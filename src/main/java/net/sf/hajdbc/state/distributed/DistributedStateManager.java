@@ -109,7 +109,15 @@ public class DistributedStateManager<Z, D extends Database<Z>> implements StateM
 	public void activated(DatabaseEvent event)
 	{
 		this.stateManager.activated(event);
+		broadcastActivation(event);
+	}
+
+	/** 广播已经在本地完成的激活，不再次写本地状态。 */
+	public void broadcastActivation(DatabaseEvent event)
+	{
 		this.dispatcher.executeAll(new ActivationCommand<Z, D>(event), this.dispatcher.getLocal());
+		// 计划交接之后，按代次的单库事件/恢复 APPLY 已携带权威状态。
+		if (event.getRouteStamp() != null) return;
 		Set<String> activeDatabases = getActiveDatabases();
 		logger.log(Level.INFO,"sync activeDatabases={0} to others", activeDatabases);
 		DatabasesEvent event2 = new DatabasesEvent(activeDatabases);

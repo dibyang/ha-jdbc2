@@ -260,6 +260,27 @@ public class H2RecoveryCoordinatorTest {
     }
   }
 
+  @Test public void onlyAnOldHealthReplyInTheCurrentViewAllowsLegacyRestore() throws Exception {
+    net.sf.hajdbc.state.health.NodeHealth oldReply = new net.sf.hajdbc.state.health.NodeHealth();
+    net.sf.hajdbc.state.health.NodeHealth modernReply = new net.sf.hajdbc.state.health.NodeHealth();
+    modernReply.setRecoveryEligible(false);
+    when(source.state.execute(isA(net.sf.hajdbc.state.health.NodeHealthCommand.class), eq(target.member)))
+        .thenReturn(oldReply, null, modernReply);
+    source.coordinator.discover();
+    assertTrue(source.coordinator.usesLegacySync());
+    stateView = new MembershipSnapshot(source.member, 2, nodes.keySet());
+    assertFalse(source.coordinator.usesLegacySync());
+    source.coordinator.discover();
+    assertFalse(source.coordinator.usesLegacySync());
+    source.coordinator.discover();
+    assertFalse(source.coordinator.usesLegacySync());
+    synchronize();
+    when(source.state.execute(isA(net.sf.hajdbc.state.health.NodeHealthCommand.class), eq(target.member)))
+        .thenReturn(oldReply);
+    source.coordinator.discover();
+    assertFalse(source.coordinator.usesLegacySync());
+  }
+
   /** 只用于测试服务端约束检查暂停，源端初始化时保持关闭。 */
   public static int gate() throws InterruptedException {
     if (pause) { entered.countDown(); if (!proceed.await(20, TimeUnit.SECONDS)) throw new IllegalStateException("Test gate was not released"); }

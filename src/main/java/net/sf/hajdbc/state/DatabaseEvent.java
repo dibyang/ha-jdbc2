@@ -27,11 +27,19 @@ import net.sf.hajdbc.util.Event;
 public class DatabaseEvent extends Event<String>
 {
 	private static final long serialVersionUID = -6709361835865578668L;
+	private final String routeStamp;
 	/**
 	 * @param database
 	 */
 	public DatabaseEvent(Database<?> database)
 	{
-		super(database.getId());
+		this(database, null);
 	}
+
+	public DatabaseEvent(Database<?> database, String routeStamp) {
+		super(database.getId());
+		this.routeStamp = routeStamp;
+	}
+
+	public String getRouteStamp() { return routeStamp; }
 }

@@ -17,7 +17,7 @@ import net.sf.hajdbc.state.distributed.StateCommandContext;
 public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Reply> {
   private static final long serialVersionUID = 1L;
   public static final int PROTOCOL_VERSION = 1;
-  public enum Action { PROBE, PREPARE, BIND_INPUT, RESTORE, QUERY, APPLY_DECISION }
+  public enum Action { PROBE, PREPARE, BIND_INPUT, RESTORE, QUERY, APPLY_DECISION, CONFIRM_REJOIN, CLOSE_REJOIN }
   public enum Status { SUPPORTED, PREPARED, INPUT_BOUND, RESTORED, DECIDED, BUSY, FAILED, UNSUPPORTED }
   public final Action action;
   public final String target;
@@ -26,11 +26,19 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
   public final String digest;
   public final String path;
   public final H2ActivationIntent.Snapshot evidence;
+  public final String handoffReceipt;
+  public final String ownerCloseDecision;
 
   private H2RecoveryCommand(Action action, String target, String identity, Operation operation,
       String digest, String path, H2ActivationIntent.Snapshot evidence) {
+    this(action, target, identity, operation, digest, path, evidence, null, null);
+  }
+
+  private H2RecoveryCommand(Action action, String target, String identity, Operation operation,
+      String digest, String path, H2ActivationIntent.Snapshot evidence, String handoffReceipt, String ownerCloseDecision) {
     this.action = action; this.target = target; this.targetIdentity = identity; this.operation = operation;
     this.digest = digest; this.path = path; this.evidence = evidence;
+    this.handoffReceipt = handoffReceipt; this.ownerCloseDecision = ownerCloseDecision;
     validate();
   }
 
@@ -56,10 +64,26 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     return new H2RecoveryCommand(Action.APPLY_DECISION, target, identity, null, evidence.digest, null, evidence);
   }
 
+  public static H2RecoveryCommand rejoin(Action action, Operation vote, String receipt,
+      String ownerDecision, H2ActivationIntent.Snapshot evidence) {
+    if (action != Action.CONFIRM_REJOIN && action != Action.CLOSE_REJOIN) throw new IllegalArgumentException();
+    return new H2RecoveryCommand(action, vote.target, vote.targetIdentity, vote, null, null, evidence, receipt, ownerDecision);
+  }
+
   /** 接收时再次校验，不能依赖 Java 反序列化执行了构造函数。 */
   public void validate() {
     text(target); hash(targetIdentity);
     if (action == null) throw new IllegalArgumentException("Missing H2 recovery action");
+    if (action == Action.CONFIRM_REJOIN || action == Action.CLOSE_REJOIN) {
+      if (handoffReceipt == null || handoffReceipt.isEmpty() || handoffReceipt.length() > 65536 || evidence == null
+          || operation == null || !operation.target.equals(target) || !operation.targetIdentity.equals(targetIdentity)
+          || operation.epoch != evidence.epoch || !operation.id.equals(evidence.operation)
+          || !operation.ownerDatabase.equals(evidence.ownerDatabase) || !operation.databases.equals(evidence.databases)
+          || !evidence.finished || !evidence.allApplied || evidence.decision != H2ActivationIntent.Decision.COMMIT
+          || (action == Action.CLOSE_REJOIN ? ownerCloseDecision == null || ownerCloseDecision.length() > 65536 : ownerCloseDecision != null))
+        throw new IllegalArgumentException("Invalid H2 rejoin decision");
+      operation.validate();
+    }
     if (action == Action.PREPARE || action == Action.BIND_INPUT || action == Action.RESTORE) {
       if (operation == null) throw new IllegalArgumentException("Missing H2 recovery operation");
       operation.validate();
@@ -177,6 +201,9 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     public final boolean running;
     public final String inputPath;
     public final boolean eligible;
+    /** 可选扩展；旧版本回包缺此字段时只能参与普通恢复。 */
+    public final String standbyWindow;
+    public final String handoffPhase, handoffReceipt, rejoinProof;
 
     public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
         H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running) {
@@ -198,6 +225,19 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
         H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
         MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible) {
+      this(status, target, identity, localDatabase, localState, localLock, intent, generation, operationEpoch,
+          running, stateView, lockView, inputPath, eligible, null);
+    }
+    public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
+        H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
+        MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible, String standbyWindow) {
+      this(status, target, identity, localDatabase, localState, localLock, intent, generation, operationEpoch, running,
+          stateView, lockView, inputPath, eligible, standbyWindow, null, null, null);
+    }
+    public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
+        H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
+        MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible, String standbyWindow,
+        String handoffPhase, String handoffReceipt, String rejoinProof) {
       this.protocol = PROTOCOL_VERSION;
       this.status = status; this.target = target; this.targetIdentity = identity; this.localDatabase = localDatabase;
       this.localState = localState; this.localLock = localLock; this.intent = intent;
@@ -205,6 +245,8 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
       this.stateView = stateView; this.lockView = lockView;
       this.inputPath = inputPath;
       this.eligible = eligible;
+      this.standbyWindow = standbyWindow;
+      this.handoffPhase = handoffPhase; this.handoffReceipt = handoffReceipt; this.rejoinProof = rejoinProof;
     }
 
     /** 确认回包来自目标成员且两个通道都已看到同一视图，不能只检查响应数量。 */

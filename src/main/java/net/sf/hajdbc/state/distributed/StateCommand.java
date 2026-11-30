@@ -52,6 +52,8 @@ public abstract class StateCommand<Z, D extends Database<Z>> implements Command<
 
 	protected abstract boolean execute(DatabaseCluster<Z, D> cluster, StateManager stateManager, D database);
 
+	protected String routeStamp() { return event.getRouteStamp(); }
+
 	/**
 	 * {@inheritDoc}
 	 * @see java.lang.Object#toString()

@@ -206,7 +206,8 @@ public class H2Dialect extends StandardDialect
 	public <Z, D extends Database<Z>> void restore(SynchronizationContext<Z,D> context, D database, Decoder decoder, File file, boolean dataOnly) throws Exception {
 		H2RecoveryCoordinator.Session recovery = H2RecoveryCoordinator.current(context.getDatabaseCluster());
 		if (recovery != null) { recovery.restore(database, file); return; }
-		if (coordinator(context) != null) throw new SQLException("H2 restore requires the protected synchronization operation");
+		H2RecoveryCoordinator<?, ?> coordinator = coordinator(context);
+		if (coordinator != null && !coordinator.usesLegacySync()) throw new SQLException("H2 restore requires the protected synchronization operation");
 		File zipFile = Paths.get(file.getPath() + ".zip").toFile();
 		if(database.isLocal()) {
 			throw new SQLException("H2 local restore is not supported by this synchronization path");

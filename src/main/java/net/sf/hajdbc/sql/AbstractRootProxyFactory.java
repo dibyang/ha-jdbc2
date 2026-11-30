@@ -64,11 +64,17 @@ public abstract class AbstractRootProxyFactory<Z, D extends Database<Z>> extends
 		
 		for (ChildProxyFactory<Z, D, Z, SQLException, ?, ? extends Exception> child: this.children())
 		{
-			this.getDatabaseCluster().getExecutor().submit(()->{
+			Runnable close = () -> {
 				StopWatch stopWatch = StopWatch.createStarted();
 				child.close(database);
 				logger.log(Level.INFO, "child {0} close cost time:{1}", child, stopWatch.toString());
-			});
+			};
+			DatabaseCluster<Z, D> cluster = this.getDatabaseCluster();
+			if (cluster instanceof DatabaseClusterImpl && ((DatabaseClusterImpl<?, ?>)cluster).tracksHandoffCleanup()) {
+				((DatabaseClusterImpl<?, ?>)cluster).submitHandoffClose(database.getId(), close);
+			} else {
+				cluster.getExecutor().submit(close);
+			}
 		}
 	}
 

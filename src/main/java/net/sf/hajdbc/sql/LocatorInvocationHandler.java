@@ -62,6 +62,9 @@ public abstract class LocatorInvocationHandler<Z, D extends Database<Z>, P, T, F
 		
 		if (this.writeMethods.contains(method))
 		{
+			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
+					H2HandoffJdbcAccess.active(this.getProxyFactory().getDatabaseCluster());
+			if (recovery != null) recovery.beforeUntrackedJdbcAccess();
 			return this.getProxyFactory().locatorsUpdateCopy() ? InvocationStrategies.INVOKE_ON_EXISTING : InvocationStrategies.INVOKE_ON_ALL;
 		}
 		

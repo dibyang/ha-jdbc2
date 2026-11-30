@@ -85,7 +85,7 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 			return InvocationStrategies.INVOKE_ON_EXISTING;
 		}
 		
-		if (executeMethodSet.contains(method))
+		if (executeMethodSet.contains(method) || handoffLarge(method, "executeLargeUpdate"))
 		{
 			List<Lock> locks = this.getProxyFactory().extractLocks((String) parameters[0]);
 			
@@ -116,7 +116,7 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 			return selectForUpdate ? this.getProxyFactory().getTransactionContext().start(strategy, this.getProxyFactory().getParentProxy()) : strategy;
 		}
 		
-		if (method.equals(executeBatchMethod))
+		if (method.equals(executeBatchMethod) || handoffLarge(method, "executeLargeBatch"))
 		{
 			return this.getProxyFactory().getTransactionContext().start(new LockingInvocationStrategy(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, this.getProxyFactory().getBatchLocks()), this.getProxyFactory().getParentProxy());
 		}
@@ -145,7 +145,8 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 	@Override
 	protected <R> Invoker<Z, D, S, R, SQLException> getInvoker(S proxy, Method method, Object... parameters) throws SQLException
 	{
-		if (method.equals(addBatchMethod) || method.equals(executeQueryMethod) || executeMethodSet.contains(method))
+		if (method.equals(addBatchMethod) || method.equals(executeQueryMethod) || executeMethodSet.contains(method)
+				|| method.getParameterCount() > 0 && handoffLarge(method, "executeLargeUpdate"))
 		{
 			parameters[0] = this.getProxyFactory().evaluate((String) parameters[0]);
 		}
@@ -160,7 +161,7 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 		{
 			this.getProxyFactory().addBatchSQL((String) parameters[0]);
 		}
-		else if (method.equals(clearBatchMethod) || method.equals(executeBatchMethod))
+		else if (method.equals(clearBatchMethod) || method.equals(executeBatchMethod) || handoffLarge(method, "executeLargeBatch"))
 		{
 			this.getProxyFactory().clearBatch();
 			this.logger.log(Level.TRACE, "Clearing recorded batch methods");
@@ -186,5 +187,9 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 	protected boolean isBatchMethod(Method method)
 	{
 		return method.equals(addBatchMethod);
+	}
+
+	protected final boolean handoffLarge(Method method, String name) {
+		return method.getName().equals(name) && H2HandoffJdbcAccess.active(this.getProxyFactory().getDatabaseCluster()) != null;
 	}
 }

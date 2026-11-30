@@ -87,7 +87,8 @@ public abstract class AbstractPreparedStatementInvocationHandler<Z, D extends Da
 			return InvocationStrategies.INVOKE_ON_EXISTING;
 		}
 		
-		if (method.equals(executeMethod) || method.equals(executeUpdateMethod))
+		if (method.equals(executeMethod) || method.equals(executeUpdateMethod)
+				|| method.getParameterCount() == 0 && handoffLarge(method, "executeLargeUpdate"))
 		{
 			return this.getProxyFactory().getTransactionContext().start(new LockingInvocationStrategy(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, this.getProxyFactory().getLocks()), this.getProxyFactory().getParentProxy());
 		}

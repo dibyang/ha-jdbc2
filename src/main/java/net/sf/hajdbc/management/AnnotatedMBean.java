@@ -208,7 +208,7 @@ public class AnnotatedMBean implements DynamicMBean
 		{
 			for (int i = 0; i < types.length; ++i)
 			{
-				classes[i] = this.bean.getClass().getClassLoader().loadClass(types[i]);
+				classes[i] = parameterType(types[i]);
 			}
 			
 			return this.bean.getClass().getMethod(method, classes).invoke(this.bean, args);
@@ -236,6 +236,22 @@ public class AnnotatedMBean implements DynamicMBean
 		catch (NoSuchMethodException e)
 		{
 			throw new MBeanException(e);
+		}
+	}
+
+	private Class<?> parameterType(String name) throws ClassNotFoundException
+	{
+		switch (name)
+		{
+			case "long": return long.class;
+			case "int": return int.class;
+			case "boolean": return boolean.class;
+			case "byte": return byte.class;
+			case "short": return short.class;
+			case "char": return char.class;
+			case "float": return float.class;
+			case "double": return double.class;
+			default: return this.bean.getClass().getClassLoader().loadClass(name);
 		}
 	}
 
