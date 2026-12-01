@@ -22,7 +22,6 @@ import net.sf.hajdbc.balancer.Balancer;
 import net.sf.hajdbc.cache.DatabaseMetaDataCache;
 import net.sf.hajdbc.codec.Decoder;
 import net.sf.hajdbc.dialect.Dialect;
-import net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator;
 import net.sf.hajdbc.distributed.CommandDispatcherFactory;
 import net.sf.hajdbc.distributed.Member;
 import net.sf.hajdbc.durability.Durability;
@@ -41,7 +40,6 @@ import net.sf.hajdbc.state.distributed.DistributedManager;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
 import net.sf.hajdbc.state.distributed.NodeState;
 import net.sf.hajdbc.state.health.ClusterHealth;
-import net.sf.hajdbc.state.health.ClusterHealthImpl;
 import net.sf.hajdbc.state.health.NodeDatabaseRestoreListener;
 import net.sf.hajdbc.state.health.NodeHealth;
 import net.sf.hajdbc.state.health.NodeStateListener;
@@ -56,7 +54,6 @@ import net.sf.hajdbc.util.concurrent.cron.CronExpression;
 import net.sf.hajdbc.util.concurrent.cron.CronThreadPoolExecutor;
 
 import javax.management.JMException;
-import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.*;
@@ -107,13 +104,6 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	private final List<DatabaseClusterListener> clusterListeners = new CopyOnWriteArrayList<DatabaseClusterListener>();
 	private final List<SynchronizationListener> synchronizationListeners = new CopyOnWriteArrayList<SynchronizationListener>();
   private final List<NodeStateListener> nodeStateListeners = new CopyOnWriteArrayList<>();
-  private final Object noticeLock = new Object();
-  private final Object roleCallbackLock = new Object();
-  private String pendingNotice;
-  private volatile String handoffNoticeStatus = "IDLE";
-  private String cleanedPeerOperation;
-  private final Map<String,Integer> outstandingCloses = new HashMap<>();
-  private final Set<String> uncertainCloses = new HashSet<>();
   private final List<NodeDatabaseRestoreListener> nodeDatabaseRestoreListeners = new CopyOnWriteArrayList<>();
 
 	public DatabaseClusterImpl(String id, DatabaseClusterConfiguration<Z, D> configuration, DatabaseClusterConfigurationListener<Z, D> listener)
@@ -337,13 +327,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 			NodeStateListener listener = iterator.next();
 			this.executor.submit(()->{
 				try {
-					if (tracksHandoffCleanup()) {
-						synchronized (roleCallbackLock) {
-							if (getClusterHealth().getState() == newState) listener.changeState(oldState, newState);
-						}
-					} else {
-						listener.changeState(oldState, newState);
-					}
+					listener.changeState(oldState, newState);
 				}catch (Exception e){
 					logger.log(Level.WARN,e);
 				}
@@ -482,53 +466,26 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	@Override
 	public boolean activate(D database, StateManager manager)
 	{
-		return activate(database, manager, false, null);
-	}
-
-	public boolean applyRemoteDatabaseEvent(D database, StateManager manager, String stamp, boolean activating) {
-		return activating ? activate(database, manager, true, stamp) : deactivate(database, manager, true, stamp);
-	}
-
-	String currentWireStamp(String id) {
-		H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-		return recovery == null || !recovery.requiresHandoffRouteStamp() ? null : recovery.getHandoffRouteStamp(id);
-	}
-
-	private boolean activate(D database, StateManager manager, boolean remote, String stamp) {
-		boolean added;
-		DatabaseEvent event;
-		boolean tracked = tracksHandoffCleanup();
-		DistributedStateManager<?, ?> distributed = manager instanceof DistributedStateManager
-			? (DistributedStateManager<?, ?>) manager : null;
-		synchronized (outstandingCloses) {
-			String current = currentWireStamp(database.getId());
-			if (remote && !Objects.equals(current, stamp)) return false;
-			if (!recoveryAllows(database)) {
-				this.balancer.remove(database);
-				database.setActive(false);
-				logger.log(Level.WARN, "Keep isolated H2 database inactive: {0}", database.getId());
-				return false;
-			}
-			event = new DatabaseEvent(database, current);
-			added = this.balancer.add(database);
-			if (added) {
-				database.setActive(true);
-				if (tracked) {
-					StateManager local = distributed == null ? manager : distributed.getLocalStateManager();
-					local.activated(event);
-				}
-			}
+		if (!recoveryAllows(database)) {
+			this.balancer.remove(database);
+			database.setActive(false);
+			logger.log(Level.WARN, "Keep isolated H2 database inactive: {0}", database.getId());
+			return false;
 		}
+		boolean added = this.balancer.add(database);
 		
 		if (added)
 		{
+			database.setActive(true);
+			
 			if (database.isDirty())
 			{
 				database.clean();
 			}
 			
-			if (!tracked) manager.activated(event);
-			else if (distributed != null) distributed.broadcastActivation(event);
+			DatabaseEvent event = new DatabaseEvent(database);
+
+			manager.activated(event);
 			
 			for (DatabaseClusterListener listener: this.clusterListeners)
 			{
@@ -545,29 +502,16 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	@Override
 	public boolean deactivate(D database, StateManager manager)
 	{
-		return deactivate(database, manager, false, null);
-	}
-
-	private boolean deactivate(D database, StateManager manager, boolean remote, String stamp) {
 		if(Tracer.db_state.isTrace()){
 			logger.log(Level.WARN, new Exception("trace db_state"),"deactivate {0}", database.getId());
 		}
-		boolean tracked = tracksHandoffCleanup();
-		DatabaseEvent event;
-		synchronized (outstandingCloses) {
-			String current = currentWireStamp(database.getId());
-			if (remote && !Objects.equals(current, stamp)) return false;
-			if (remote && database.isLocal()) {
-				H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-				if (recovery != null && recovery.hasAcceptedLocalHandoff()) return false;
-			}
-			event = new DatabaseEvent(database, current);
-			if (!this.balancer.remove(database)) return false;
+		boolean removed = this.balancer.remove(database);
+		
+		if (removed)
+		{
 			database.setActive(false);
-			if (tracked) registerClose(database.getId());
-		}
-		boolean completed = false;
-		try {
+
+			DatabaseEvent event = new DatabaseEvent(database);
 			manager.deactivated(event);
 			
 			for (DatabaseClusterListener listener: this.clusterListeners)
@@ -577,48 +521,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
       if(database.isLocal() && (getClusterHealth() != null)){
         getClusterHealth().setState(NodeState.offline);
       }
-			completed = true;
-			return true;
-		} finally {
-			if (tracked) completeClose(database.getId(), completed);
 		}
-	}
-
-	boolean tracksHandoffCleanup() {
-		H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-		return recovery != null && (recovery.tracksHandoffWrites() || recovery.requiresHandoffRouteStamp());
-	}
-
-	private void registerClose(String databaseId) {
-		synchronized (outstandingCloses) {
-			outstandingCloses.merge(databaseId, 1, Integer::sum);
-		}
-	}
-
-	private void completeClose(String databaseId, boolean completed) {
-		synchronized (outstandingCloses) {
-			if (!completed) uncertainCloses.add(databaseId);
-			int count = outstandingCloses.get(databaseId) - 1;
-			if (count == 0) outstandingCloses.remove(databaseId);
-			else outstandingCloses.put(databaseId, count);
-		}
-	}
-
-	/** 任务仍按数据库键关闭旧句柄。最后一个任务实际退出后才能重新使用同一键。 */
-	void submitHandoffClose(String databaseId, Runnable close) {
-		registerClose(databaseId);
-		try {
-			getExecutor().execute(() -> {
-				boolean completed = false;
-				try {
-					close.run();
-					completed = true;
-				} finally { completeClose(databaseId, completed); }
-			});
-		} catch (java.util.concurrent.RejectedExecutionException rejected) {
-			completeClose(databaseId, false);
-			throw rejected;
-		}
+		
+		return removed;
 	}
 
 	/**
@@ -796,181 +701,6 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		return null;
   }
 
-  /** 本地持久交接状态；仅查询，不触发恢复、选主或网络请求。 */
-  @ManagedAttribute
-  public String getH2HandoffStatus() {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-    return recovery == null ? "UNAVAILABLE" : recovery.getHandoffStatus();
-  }
-
-  private ClusterHealthImpl handoffHealth() throws IOException {
-    ClusterHealth health = getClusterHealth();
-    if (!(health instanceof ClusterHealthImpl)) throw new IOException("H2 planned handoff requires distributed health");
-    return (ClusterHealthImpl)health;
-  }
-
-  @ManagedOperation
-  public void prepareH2HandoffStandby(long sequence, String operation) throws IOException {
-    handoffHealth().prepareHandoffStandby(sequence, operation);
-  }
-
-  @ManagedOperation
-  public void prepareH2HandoffSource(long sequence, String operation) throws IOException {
-    handoffHealth().prepareHandoffSource(sequence, operation);
-  }
-
-  @ManagedOperation
-  public String sealH2Handoff(long sequence, String operation) throws IOException {
-    return handoffHealth().sealHandoff(sequence, operation);
-  }
-
-  @ManagedOperation
-  public void cancelH2HandoffSource(long sequence, String operation) throws IOException {
-    handoffHealth().cancelHandoffSource(sequence, operation);
-  }
-
-  @ManagedOperation
-  public void acceptH2Handoff(String receipt) throws IOException {
-    ClusterHealthImpl health = handoffHealth();
-    if (health.alreadyAcceptedHandoff(receipt)) return;
-    H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-    if (recovery == null) throw new IOException("H2 handoff is unavailable");
-    health.publishAcceptedHandoff(recovery.acceptHandoff(receipt));
-  }
-
-  @ManagedOperation
-  public void retryH2HandoffNotification(String operation) throws IOException {
-    handoffHealth().retryHandoffNotification(operation);
-  }
-
-  @ManagedAttribute
-  public String getH2HandoffNotificationStatus() { return handoffNoticeStatus; }
-
-  boolean eligibleLocalHandoff(String operation) {
-    H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-    return recovery != null && recovery.isLocalEligible() && recovery.isAcceptedLocalHandoff(operation);
-  }
-
-  boolean isolatedHandoffPeer(String databaseId) {
-    H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-    return recovery != null && !recovery.allowsHandoffRoute(databaseId);
-  }
-
-  /** 返回仅表示已向已有角色监听器发出通知。VIP 归属与业务就绪由外部探针确认。 */
-  public void notifyAcceptedHandoff(String operation, NodeState old) throws IOException {
-    synchronized (noticeLock) {
-      if (!eligibleLocalHandoff(operation) || !getClusterHealth().isHost())
-        throw new IOException("No matching published local handoff role");
-      if (operation.equals(pendingNotice)) return;
-      if (pendingNotice != null || nodeStateListeners.isEmpty())
-        throw new IOException("H2 handoff role listener is unavailable or busy");
-      pendingNotice = operation;
-      handoffNoticeStatus = "QUEUED:" + operation;
-      try {
-        executor.execute(() -> {
-          boolean delivered = false;
-          try {
-            boolean success = true;
-            synchronized (roleCallbackLock) {
-              for (NodeStateListener listener : nodeStateListeners) {
-                if (!eligibleLocalHandoff(operation) || !getClusterHealth().isHost()) return;
-                try {
-                  listener.changeState(old, NodeState.host);
-                } catch (RuntimeException failure) {
-                  success = false;
-                  logger.log(Level.WARN, failure, "H2 handoff role listener failed");
-                }
-              }
-            }
-            delivered = success;
-          } catch (RuntimeException failure) {
-            logger.log(Level.WARN, failure, "H2 handoff role notification failed");
-          } finally {
-            synchronized (noticeLock) {
-              handoffNoticeStatus = (delivered ? "DELIVERED:" : "RETRY_REQUIRED:") + operation;
-              pendingNotice = null;
-            }
-          }
-        });
-      } catch (RuntimeException failure) {
-        pendingNotice = null;
-        handoffNoticeStatus = "RETRY_REQUIRED:" + operation;
-        throw new IOException("H2 handoff role notification was not queued", failure);
-      }
-    }
-  }
-
-  /** 受保护恢复已为本机建好路由。只做本地摘库与状态修复，禁止向已隔离的旧主广播。 */
-  public void prepareAcceptedHandoffRoutes(String operation, StateManager localState) throws IOException {
-    if (!eligibleLocalHandoff(operation))
-      throw new IOException("No matching eligible H2 handoff");
-    D local = getLocalDatabase();
-    if (configuration.getDatabaseMap().size() != 2 || local == null || !local.isLocal()
-        || !local.isActive() || !balancer.contains(local) || !localState.getActiveDatabases().contains(local.getId()))
-      throw new IOException("The local restored H2 database is not active");
-    for (D peer : configuration.getDatabaseMap().values()) {
-      if (peer.getId().equals(local.getId())) continue;
-      if (peer.isLocal() || !isolatedHandoffPeer(peer.getId()))
-        throw new IOException("The old H2 host is not isolated");
-      // 收到的旧活动列表也可能先移除 balancer 项；不能据此跳过对旧 proxy 的关闭。
-      synchronized (outstandingCloses) {
-        balancer.remove(peer);
-        if (peer.isActive()) peer.setActive(false);
-      }
-      if (localState.getActiveDatabases().contains(peer.getId())) localState.deactivated(new DatabaseEvent(peer));
-      if (!operation.equals(cleanedPeerOperation)) {
-        DatabaseEvent event = new DatabaseEvent(peer);
-        for (DatabaseClusterListener listener : clusterListeners) listener.deactivated(event);
-        cleanedPeerOperation = operation;
-      }
-    }
-    if (balancer.size() != 1 || !balancer.contains(local)
-        || !localState.getActiveDatabases().equals(Collections.singleton(local.getId())))
-      throw new IOException("H2 handoff local routing is incomplete");
-  }
-
-  public boolean isHandoffRouteReady(String databaseId) {
-    synchronized (outstandingCloses) {
-      D database = configuration.getDatabaseMap().get(databaseId);
-      return database != null && database.isActive() && balancer.contains(database)
-          && !outstandingCloses.containsKey(databaseId) && !uncertainCloses.contains(databaseId);
-    }
-  }
-
-  /** 仅由持有交权凭据的新主调度；协调者再次核对凭据、成员和旧主的受限启动。 */
-  public void synchronizeReturningHandoffPeer(String databaseId) throws Exception {
-    H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-    ClusterHealth health = getClusterHealth();
-    if (recovery == null || health == null || !health.isHost() || !databaseId.equals(recovery.rejoiningTarget())) return;
-    D database = getDatabase(databaseId);
-    SynchronizationStrategy strategy = configuration.getSynchronizationStrategyMap().get(configuration.getDefaultSynchronizationStrategy());
-    if (database == null || database.isLocal() || !(strategy instanceof net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy))
-      throw new IOException("H2 peer rejoin requires a remote target and protected dump/restore");
-    synchronized (outstandingCloses) {
-      if (outstandingCloses.containsKey(databaseId) || uncertainCloses.contains(databaseId)) return;
-    }
-    synchronized (database) {
-      recovery.synchronizeRejoiningTarget(databaseId, () -> synchronizeH2Data(database, strategy, recovery));
-    }
-  }
-
-  /** 拒绝旧窗口的激活与摘除其读写路由互斥，持锁范围仅限本地路由集合。 */
-  public void retainCancelledHandoffSource(String operation, String localId) {
-    synchronized (outstandingCloses) {
-      H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-      if (recovery == null || !("SOURCE_REVOKED:" + operation).equals(recovery.getHandoffStatus()))
-        throw new IllegalStateException("H2 source handoff has not been revoked");
-      D local = getDatabase(localId);
-      if (local == null || !local.isLocal()) throw new IllegalStateException("Local H2 source unavailable");
-      for (D database : configuration.getDatabaseMap().values()) {
-        if (!local.getId().equals(database.getId())) balancer.remove(database);
-      }
-      if (balancer.size() != 1 || !balancer.contains(local))
-        throw new IllegalStateException("H2 cancellation requires the local source as its only route");
-    }
-  }
-
   @Override
   public DistributedManager<Z, D> getDistributedManager() {
 		if(stateManager instanceof DistributedManager) {
@@ -1126,11 +856,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 				D database = this.getDatabase(databaseId);
 				if (database != null)
 				{
-					synchronized (outstandingCloses) {
-						if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
-						this.balancer.add(database);
-						database.setActive(true);
-					}
+					if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
+					this.balancer.add(database);
+					database.setActive(true);
 				}
 				else
 				{
@@ -1377,14 +1105,11 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		for(String db : activeDatabases){
 			logger.log(Level.INFO,"sync active database: {0} from other node.", db);
 			D database = getDatabase(db);
-			synchronized (outstandingCloses) {
-				if (currentWireStamp(db) != null) continue;
-				if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
-				boolean add = this.balancer.add(database);
-				if(add){
-					logger.log(Level.INFO,"active database {0} is add.", db);
-					database.setActive(true);
-				}
+			if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
+			boolean add = this.balancer.add(database);
+			if(add){
+				logger.log(Level.INFO,"active database {0} is add.", db);
+				database.setActive(true);
 			}
 		}
 	}
@@ -1393,11 +1118,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 
 		private boolean recoveryAllows(D database) {
 			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-			String id = database.getId();
-			synchronized (outstandingCloses) {
-				if (outstandingCloses.containsKey(id) || uncertainCloses.contains(id)) return false;
-			}
-			return recovery == null || (recovery.allowsHandoffRoute(id) && recovery.isEligible(id)) || recovery.isApplying(id);
+			return recovery == null || recovery.isEligible(database.getId()) || recovery.isApplying(database.getId());
 		}
 
 	boolean activate(D database, SynchronizationStrategy strategy) throws SQLException, InterruptedException {
@@ -1407,19 +1128,13 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 				return false;
 			}
 			ClusterHealth clusterHealth = this.getClusterHealth();
-			H2RecoveryCoordinator<?, ?> recovery = H2RecoveryCoordinator.get(this);
-			String requiredWindow = null;
-			if (recovery != null && database.getId().equals(recovery.rejoiningTarget())) return false;
 			if(clusterHealth != null && !database.isLocal()){
 				//远程节点需要状态正常才允许激活
 				Member find = getDistributedManager().getMember(database.getIp());
 				if (find != null) {
 					NodeHealth nodeHealth = clusterHealth.getNodeHealth(find);
-					if (nodeHealth == null || nodeHealth.getState() == null) return false;
-					if (NodeState.offline.equals(nodeHealth.getState())) {
-						if (!clusterHealth.isHost() || recovery == null || !(strategy instanceof net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy)) return false;
-						requiredWindow = recovery.sourceWindowFor(database.getId());
-						if (requiredWindow == null) return false;
+					if (nodeHealth == null || nodeHealth.getState() == null || NodeState.offline.equals(nodeHealth.getState())) {
+						return false;
 					}
 				} else {
 					return false;
@@ -1433,8 +1148,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 			if(Tracer.db_state.isTrace()){
 				logger.log(Level.WARN, new Exception("trace db_state"),"activate {0}", database.getId());
 			}
+				net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
 				if (recovery != null && !recovery.usesLegacySync() && strategy instanceof net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy)
-					return activateProtectedH2(database, strategy, recovery, requiredWindow);
+					return activateProtectedH2(database, strategy, recovery);
 				if (!recoveryAllows(database)) throw new SQLException("Isolated H2 target requires protected dump-restore synchronization");
 				StopWatch stopWatch = StopWatch.createStarted();
 			Lock lock = this.lockManager.writeLock(null);
@@ -1482,24 +1198,12 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	}
 
 		private boolean activateProtectedH2(D database, SynchronizationStrategy strategy,
-			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery, String requiredWindow) throws SQLException, InterruptedException {
+			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery) throws SQLException, InterruptedException {
 			if (this.balancer.contains(database)) return false;
 			StopWatch watch = StopWatch.createStarted();
 			activating.set(true);
 			try {
-				recovery.synchronize(database.getId(), () -> synchronizeH2Data(database, strategy, recovery), requiredWindow);
-				logger.log(Level.INFO, Messages.DATABASE_SYNC_END.getMessage(this, database));
-				return this.balancer.contains(database) && database.isActive();
-			} catch (SQLException | InterruptedException failure) { throw failure; }
-			catch (Exception failure) { throw new SQLException("Protected H2 synchronization did not complete", failure); }
-			finally {
-				activating.set(false);
-				watch.stop();
-				logger.log(Level.INFO, "Protected H2 synchronization time {0}", watch.toString());
-			}
-		}
-
-		private void synchronizeH2Data(D database, SynchronizationStrategy strategy, H2RecoveryCoordinator<?, ?> recovery) throws Exception {
+				recovery.synchronize(database.getId(), () -> {
 					D source = getLocalDatabase();
 					if (source == null || !recovery.isEligible(source.getId())) throw new SQLException("No eligible local H2 synchronization source");
 					try (SynchronizationContextImpl<Z, D> context = new SynchronizationContextImpl<Z, D>(this, database, source)) {
@@ -1509,6 +1213,16 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 						strategy.synchronize(context);
 						for (SynchronizationListener listener : this.synchronizationListeners) listener.afterSynchronization(event);
 					}
+				});
+				logger.log(Level.INFO, Messages.DATABASE_SYNC_END.getMessage(this, database));
+				return this.balancer.contains(database) && database.isActive();
+			} catch (SQLException | InterruptedException failure) { throw failure; }
+			catch (Exception failure) { throw new SQLException("Protected H2 synchronization did not complete", failure); }
+			finally {
+				activating.set(false);
+				watch.stop();
+				logger.log(Level.INFO, "Protected H2 synchronization time {0}", watch.toString());
+			}
 		}
 
 	class FailureDetectionTask implements Runnable

@@ -148,34 +148,6 @@ public class H2RecoveryCommandTest {
     } catch (IllegalArgumentException expected) { }
   }
 
-  @Test public void rejoinVoteBindsCurrentMembersToTheSameCompletedRestoreAcrossRestarts() throws Exception {
-    H2RecoveryCommand.Operation restore = operation(), vote = operation();
-    Path path = temporary.getRoot().toPath().resolve("return.intent");
-    H2ActivationIntent.create(path, SHA);
-    try (H2ActivationIntent intent = new H2ActivationIntent(path, SHA)) {
-      intent.prepare(restore.epoch, restore.id, restore.owner(), restore.ownerDatabase,
-          restore.membership(), SHA, restore.participants(), restore.databases);
-      intent.commit(restore.epoch, restore.id, 4);
-      intent.applied(restore.epoch, restore.id);
-      try {
-        H2RecoveryCommand.rejoin(H2RecoveryCommand.Action.CONFIRM_REJOIN, vote, "grant", null, intent.snapshot());
-        fail("Missing all-participant acknowledgement");
-      } catch (IllegalArgumentException expected) { }
-      intent.allApplied(restore.epoch, restore.id);
-      H2RecoveryCommand request = H2RecoveryCommand.rejoin(H2RecoveryCommand.Action.CLOSE_REJOIN,
-          vote, "grant", "owner-close", intent.snapshot());
-      H2RecoveryCommand copy = net.sf.hajdbc.util.Objects.deserialize(net.sf.hajdbc.util.Objects.serialize(request));
-      copy.validate();
-      assertFalse(copy.isOutOfBand());
-      assertNotEquals(restore.owner(), vote.owner());
-      assertEquals(restore.membership(), copy.evidence.membership);
-      assertEquals(vote.membership(), copy.operation.membership());
-      assertEquals("grant", copy.handoffReceipt);
-      assertEquals("owner-close", copy.ownerCloseDecision);
-      assertNull(copy.path);
-    }
-  }
-
   @Test public void missingOrChangedViewsAndWrongResponderCannotPassPreflight() {
     H2RecoveryCommand.Operation operation = operation();
     H2RecoveryCommand.Reply old = new H2RecoveryCommand.Reply(H2RecoveryCommand.Status.SUPPORTED,

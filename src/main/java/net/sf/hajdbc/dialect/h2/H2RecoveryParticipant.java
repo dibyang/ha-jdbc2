@@ -48,12 +48,7 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
     // 所有目标共用不可重入的全局写锁。先收口终局，再保留 PENDING，避免自己阻塞后续重放。
     // 本方法仍在状态通道/健康调度启动前执行，过程中的路由尚未交给业务调用。
     for (boolean pending : new boolean[] {false, true}) {
-      java.util.List<String> ordered = new java.util.ArrayList<>(store.databases());
-      // 重新入群的终局须长期保留全局写锁，故先重放其他目标已经结束的路由。
       for (String database : store.databases()) {
-        if (store.requiresRejoinFence(database)) { ordered.remove(database); ordered.add(database); }
-      }
-      for (String database : ordered) {
         H2RecoveryStore.Target target = store.target(database);
         synchronized (target) {
           H2ActivationIntent.Snapshot record = target.intent.snapshot();
@@ -76,26 +71,11 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
       H2RecoveryStore.Target target = store.target(command.target);
       if (!target.identity.equals(command.targetIdentity)) throw new IOException("H2 target identity mismatch");
       if (command.action == H2RecoveryCommand.Action.RESTORE) return restore(command, target);
-      if (command.action == H2RecoveryCommand.Action.PREPARE && store.requiresRejoinPrepare(command.target))
-        verifyRejoinPrepare(command.operation);
-      boolean rejoin = command.action == H2RecoveryCommand.Action.CONFIRM_REJOIN || command.action == H2RecoveryCommand.Action.CLOSE_REJOIN;
-      if (command.action == H2RecoveryCommand.Action.APPLY_DECISION || rejoin) verifyDecision(command);
+      if (command.action == H2RecoveryCommand.Action.APPLY_DECISION) verifyDecision(command);
       synchronized (target) {
         if (stopped) throw new IOException("H2 recovery participant is stopped");
         Session session = sessions.get(command.target);
         switch (command.action) {
-          case CONFIRM_REJOIN: case CLOSE_REJOIN:
-            H2HandoffReceipt grant = store.handoffReceipt();
-            if (!grant.encode().equals(command.handoffReceipt) || !localDatabase.equals(grant.source)
-                || grant.owner.equals(MembershipSnapshot.memberId(state.getDispatcher().getLocal()))
-                || !localDatabase.equals(command.target)) throw new IOException("Wrong H2 returning member");
-            requireScope(target.intent.snapshot(), command.evidence);
-            if (command.action == H2RecoveryCommand.Action.CONFIRM_REJOIN) store.confirmRejoin(grant.sequence, grant.operation);
-            else {
-              store.closeStandby(grant.sequence, grant.operation, command.ownerCloseDecision);
-              activateRejoined(command.target, session, command.evidence, true);
-            }
-            return reply(command, target, Status.DECIDED);
           case PROBE: case QUERY: return reply(command, target, Status.SUPPORTED);
           case PREPARE:
             prepare(command.operation, target, session);
@@ -140,32 +120,6 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
       cluster.deactivate(cluster.getDatabase(operation.target), state.getLocalStateManager());
       if (localDatabase.equals(operation.target)) target.journal.openSession(operation.epoch, operation.id);
       session.operation = operation;
-    }
-  }
-
-  /** 旧源 A 在任何破坏性恢复之前独立核实发起端 B 已接受交权且已持久准备本轮。 */
-  @SuppressWarnings({"unchecked","rawtypes"})
-  private void verifyRejoinPrepare(Operation operation) throws IOException {
-    H2HandoffReceipt grant = store.handoffReceipt();
-    requireViews(operation);
-    if (!operation.databases.equals(store.databases()) || !grant.target.equals(operation.ownerDatabase)
-        || !grant.source.equals(operation.target) || operation.participants().contains(grant.owner))
-      throw new IOException("H2 rejoin has the wrong owner or old member incarnation");
-    if (localDatabase.equals(grant.target)) {
-      if (!operation.ownerState.equals(state.getDispatcher().getLocal()) || !operation.ownerLock.equals(locks.getLocalMember())
-          || !"ACCEPTED".equals(store.handoffPhase()) || cluster.getClusterHealth() == null || !cluster.getClusterHealth().isHost())
-        throw new IOException("H2 rejoin must be prepared by the current host");
-      H2HandoffFenceEvidence.requireConfirmed(grant.operation, grant.encode());
-    } else {
-      Reply owner = (Reply) state.execute((net.sf.hajdbc.distributed.Command) H2RecoveryCommand.query(operation.target,
-          operation.targetIdentity), operation.ownerState);
-      if (owner == null || !owner.matchesViews(operation.ownerState, operation.stateView, operation.lockView)
-          || !operation.ownerLock.equals(owner.localLock) || !grant.target.equals(owner.localDatabase)
-          || !grant.encode().equals(owner.handoffReceipt) || !"ACCEPTED".equals(owner.handoffPhase)
-          || owner.intent == null || owner.intent.decision != H2ActivationIntent.Decision.PENDING
-          || operation.epoch != owner.intent.epoch || !operation.id.equals(owner.intent.operation))
-        throw new IOException("H2 rejoin has no matching durable preparation at the write owner");
-      requireViews(operation);
     }
   }
 
@@ -269,9 +223,6 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
     int completionWitnesses = 0;
     java.util.Set<Member> lockMembers = new java.util.HashSet<>();
     java.util.Set<String> databases = new java.util.HashSet<>();
-    boolean rejoin = command.action == H2RecoveryCommand.Action.CONFIRM_REJOIN || command.action == H2RecoveryCommand.Action.CLOSE_REJOIN;
-    if (rejoin && (view.getMembers().size() != 2 || !view.equals(command.operation.stateView) || !lockView.equals(command.operation.lockView)))
-      throw new IOException("H2 rejoin requires the current two voting members");
     for (Map.Entry<Member, Reply> entry : responses.entrySet()) {
       Reply response = entry.getValue();
       if (response == null || !response.matchesViews(entry.getKey(), view, lockView)
@@ -279,17 +230,6 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
           || !store.databases().contains(response.localDatabase)
           || !lockMembers.add(response.localLock) || !databases.add(response.localDatabase))
         throw new IOException("Invalid H2 decision responder");
-      if (rejoin && (!command.handoffReceipt.equals(response.handoffReceipt) || response.intent == null || !response.intent.allApplied
-          || !response.intent.finished || response.intent.epoch != command.evidence.epoch
-          || !response.intent.operation.equals(command.evidence.operation) || response.intent.decision != H2ActivationIntent.Decision.COMMIT
-          || response.intent.restoredGeneration != command.evidence.restoredGeneration
-          || (response.localDatabase.equals(command.evidence.ownerDatabase)
-              && (!entry.getKey().equals(command.operation.ownerState) || !response.localLock.equals(command.operation.ownerLock)
-                  || !("ACCEPTED".equals(response.handoffPhase) || "OWNER_CLOSING".equals(response.handoffPhase))
-                  || (command.action == H2RecoveryCommand.Action.CLOSE_REJOIN
-                      && (!"OWNER_CLOSING".equals(response.handoffPhase) || response.rejoinProof == null
-                          || !command.ownerCloseDecision.equals("OWNER_CLOSED." + response.rejoinProof)))))))
-        throw new IOException("H2 rejoin owner or applied decision is unconfirmed");
       if (response.intent != null && response.intent.epoch == command.evidence.epoch
           && response.intent.operation.equals(command.evidence.operation)) {
         requireScope(response.intent, command.evidence, true);
@@ -311,8 +251,6 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
   private void apply(String database, H2RecoveryStore.Target target, Session session,
       H2ActivationIntent.Snapshot proof) throws Exception {
     if (session.fence == null) throw new IOException("H2 activation has no write protection");
-    boolean retain = proof.decision == H2ActivationIntent.Decision.COMMIT && store.requiresRejoinFence(database);
-    if (retain) session.fence.retainForRejoin();
     if (target.journal.isRunning()) {
       if (proof.decision == H2ActivationIntent.Decision.ABORT) {
         // 立即关闭接收资格，使尚未开始的 DROP/COMMIT 在阶段回调处停止；锁仍等物理调用退出。
@@ -331,7 +269,7 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
             target.journal.confirmCommitted(target.intent);
             target.journal.invalidateSession(proof.epoch, proof.operation);
           }
-          if (!retain) cluster.activate(cluster.getDatabase(database), state.getLocalStateManager());
+          cluster.activate(cluster.getDatabase(database), state.getLocalStateManager());
         } else {
           if (session.operation != null && localDatabase.equals(database))
             target.journal.invalidateSession(proof.epoch, proof.operation);
@@ -341,38 +279,6 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
     });
     if (proof.allApplied) target.intent.allApplied(proof.epoch, proof.operation);
     session.operation = null;
-  }
-
-  private void activateRejoined(String database, Session session, H2ActivationIntent.Snapshot proof, boolean returning) throws Exception {
-    if (session.fence == null) throw new IOException("Missing H2 rejoin write fence");
-    session.fence.retainForRejoin();
-    applying.set(database);
-    try {
-      cluster.activate(cluster.getDatabase(database), state.getLocalStateManager());
-      if (!(cluster instanceof net.sf.hajdbc.sql.DatabaseClusterImpl)
-          || !((net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>) cluster).isHandoffRouteReady(database))
-        throw new IOException("H2 rejoined route is not ready");
-      if (returning) {
-        String owner = store.rejoinedOwner();
-        cluster.activate(cluster.getDatabase(owner), state.getLocalStateManager());
-        if (!((net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>) cluster).isHandoffRouteReady(owner))
-          throw new IOException("H2 rejoined standby cannot route its owner");
-        session.fence.finishRejoin(proof.epoch, proof.operation);
-      }
-    } finally { applying.remove(); }
-  }
-
-  void finishRejoiningOwner(H2HandoffReceipt original, String peerProof, H2ActivationIntent.Snapshot proof) throws Exception {
-    String database = original.source;
-    synchronized (store.target(database)) {
-      Session session = sessions.get(database);
-      requireScope(store.target(database).intent.snapshot(), proof);
-      activateRejoined(database, session, proof, false);
-      if (!((net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>) cluster).isHandoffRouteReady(original.target))
-        throw new IOException("Current H2 write owner route is not ready");
-      store.finishOwner(original.sequence, original.operation, peerProof);
-      session.fence.finishRejoin(proof.epoch, proof.operation);
-    }
   }
 
   public boolean isEligible(String database) { return !stopped && store.isEligible(database); }
@@ -463,17 +369,11 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
 
   private Reply reply(H2RecoveryCommand command, H2RecoveryStore.Target target, Status status) throws IOException {
     H2ActivationIntent.Snapshot intent = target.intent.snapshot();
-    String standbyWindow;
-    synchronized (store) {
-      standbyWindow = localDatabase.equals(command.target) && "STANDBY_PENDING".equals(store.handoffPhase())
-          ? store.handoffSequence() + ":" + store.handoffOperation() : null;
-    }
     return new Reply(status, command.target, target.identity, localDatabase, state.getDispatcher().getLocal(),
         locks.getLocalMember(), intent, target.journal.getGeneration(),
         target.journal.getOperationEpoch(), target.journal.isRunning(),
         state.getDispatcher().membershipSnapshot(), locks.membershipSnapshot(),
-        intent.epoch == 0 ? null : store.inputPath(command.target, intent.operation).toString(), store.isEligible(command.target),
-        standbyWindow, store.handoffPhase(), store.durableReceipt(), store.durableRejoinProof());
+        intent.epoch == 0 ? null : store.inputPath(command.target, intent.operation).toString(), store.isEligible(command.target));
   }
 
   private static void requireScope(H2ActivationIntent.Snapshot local, H2ActivationIntent.Snapshot proof) throws IOException {

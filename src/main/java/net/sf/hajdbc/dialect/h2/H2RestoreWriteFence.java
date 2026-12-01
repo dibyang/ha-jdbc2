@@ -13,7 +13,6 @@ public final class H2RestoreWriteFence {
   private final WriteLock lock;
   private volatile boolean held;
   private volatile boolean needsLocalApply;
-  private volatile boolean rejoinPending;
 
   /** 启动时若发现未决意向立即恢复本地写保护；失败则禁止集群继续启动。 */
   public H2RestoreWriteFence(H2ActivationIntent intent, WriteLock lock) throws IOException {
@@ -87,34 +86,20 @@ public final class H2RestoreWriteFence {
       intent.applied(epoch, operation);
       needsLocalApply = false;
     }
-    if (!intent.requiresFence() && !rejoinPending) release();
-  }
-
-  /** 重入决定与路由是同一写保护区；远端确认期间保留已经取得的实际锁。 */
-  synchronized void retainForRejoin() throws IOException {
-    if (!held) acquire();
-    rejoinPending = true;
-  }
-
-  synchronized void finishRejoin(long epoch, String operation) throws IOException {
-    H2ActivationIntent.Snapshot record = intent.snapshot();
-    if (record.epoch != epoch || !record.operation.equals(operation) || !record.finished || !record.allApplied)
-      throw new IOException("H2 rejoin decision is incomplete");
-    rejoinPending = false;
-    if (!intent.requiresFence() && !needsLocalApply) release();
+    if (!intent.requiresFence()) release();
   }
 
   /** 成员离开或迟到 unlock 只请求释放；未决/未应用/文件故障一律保留保护。 */
   public synchronized boolean requestRelease(long epoch, String operation) throws IOException {
     H2ActivationIntent.Snapshot record = intent.snapshot();
-    if (record.epoch != epoch || !record.operation.equals(operation) || isUnresolved()) return false;
+    if (record.epoch != epoch || !record.operation.equals(operation) || intent.requiresFence() || needsLocalApply) return false;
     release();
     return true;
   }
 
   // 管理器在自己的注册锁内读取；不能反向等待正执行本地路由回调的 fence 监视器。
   public boolean isHeld() { return held; }
-  public boolean isUnresolved() { return intent.requiresFence() || needsLocalApply || rejoinPending; }
+  public boolean isUnresolved() { return intent.requiresFence() || needsLocalApply; }
 
   private void acquire() throws IOException {
     if (!lock.tryLock()) throw new IOException("Unable to acquire H2 recovery write fence");

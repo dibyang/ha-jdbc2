@@ -158,13 +158,7 @@ public class ConnectionInvocationHandler<Z, D extends Database<Z>, P> extends Ch
 		
 		if (endTransactionMethodSet.contains(method))
 		{
-			TransactionContext<Z, D> context = this.getProxyFactory().getTransactionContext();
-			InvocationStrategy strategy = context.end(InvocationStrategies.END_TRANSACTION_INVOKE_ON_ALL, phaseRegistry.get(method));
-			if (context instanceof LocalTransactionContext) {
-				boolean terminal = !method.equals(setAutoCommitMethod) || Boolean.TRUE.equals(parameters[0]);
-				return ((LocalTransactionContext<?, ?>) context).trackEnd(strategy, terminal);
-			}
-			return strategy;
+			return this.getProxyFactory().getTransactionContext().end(InvocationStrategies.END_TRANSACTION_INVOKE_ON_ALL, phaseRegistry.get(method));
 		}
 		
 		if (method.equals(rollbackSavepointMethod) || method.equals(releaseSavepointMethod))

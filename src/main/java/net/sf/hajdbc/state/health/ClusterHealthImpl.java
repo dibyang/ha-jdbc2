@@ -60,13 +60,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   //private volatile boolean unattended = true;
   private final ExecutorService executorService;
 
-  private final Object roleLock = new Object();
-  private final java.util.concurrent.locks.ReentrantReadWriteLock roleDispatch = new java.util.concurrent.locks.ReentrantReadWriteLock();
-  private String publishedHandoff;
-  private String completedHandoff;
-  private final AtomicBoolean rejoinInFlight = new AtomicBoolean();
-  private volatile long lastRejoinAttempt;
-  private volatile NodeState state = NodeState.offline;
+  private NodeState state = NodeState.offline;
   private volatile long offsetTime = 0;
   //准备选主
   private volatile boolean readyElect = false;
@@ -153,7 +147,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   @Override
   public NodeHealth getNodeHealth() {
     NodeHealth health = new NodeHealth();
-    health.setRecoveryEligible(recoveryEligible() && (ordinaryElectionAllowed() || (isHost() && hasAcceptedHandoff())));
+    health.setRecoveryEligible(recoveryEligible());
     health.setState(state);
     health.setLastOnlyHost(arbiter.getLocalTokenStore().isOnlyHost());
     health.setLocal(arbiter.getLocalTokenStore().getToken());
@@ -215,25 +209,12 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
 
   @Override
   public void setState(NodeState state) {
-    synchronized (roleLock) {
-      publishState(state);
-    }
-  }
-
-  private void publishState(NodeState state) {
-    if (state == NodeState.host && !ordinaryElectionAllowed()) return;
     if (state == null) {
       state = NodeState.offline;
     }
     if (!state.equals(this.state)) {
       NodeState old = this.state;
-      net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-          net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-      if (recovery != null && state == NodeState.host && recovery.rejoinedOwnerDatabase() != null
-          && (!stateManager.getLocal().equals(host) || !recovery.isLocalEligible())) return;
-      if (recovery != null && state != NodeState.host) recovery.onOrdinaryRole(false);
       this.state = state;
-      if (recovery != null && state == NodeState.host) recovery.onOrdinaryRole(true);
       changeState(old, this.state);
     }
   }
@@ -282,7 +263,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
    * @return Can it elect.
    */
   private boolean canElect() {
-    if (!recoveryEligible() || !ordinaryElectionAllowed()) return false;
+    if (!recoveryEligible()) return false;
     if (isUp()) {
       if (arbiter.isObservable(false)) {
         DatabaseCluster cluster = stateManager.getDatabaseCluster();
@@ -303,7 +284,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
    * start elect host node.
    */
   private synchronized void elect() throws InterruptedException, StartFailException {
-    if (!recoveryEligible() || !ordinaryElectionAllowed()) return;
+    if (!recoveryEligible()) return;
     //准备开始选主
     this.readyElect = true;
     Lock lock = stateManager.getDatabaseCluster().getLockManager().onlyLock(HOST_ELECT);
@@ -341,12 +322,8 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
           HostCommand hostCommand = new HostCommand();
           hostCommand.setHost(host.getKey());
           hostCommand.setToken(host.getValue().getLocal());
-          if (applyHost(host.getKey())) {
-            stateManager.executeAll(hostCommand, stateManager.getLocal());
-          } else {
-            readyElect = false;
-            throw new StartFailException();
-          }
+          this.host(host.getKey(), host.getValue().getLocal());
+          stateManager.executeAll(hostCommand, stateManager.getLocal());
         }else{
           logger.warn("can not elect host node. try start from another node.");
           throw new StartFailException();
@@ -505,48 +482,23 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
 
   @Override
   public void host(Member host, long token) {
-    applyHost(host);
-  }
-
-  private boolean applyHost(Member host) {
-    Lock dispatch = roleDispatch.readLock();
-    dispatch.lock();
-    try {
-      if (!ordinaryElectionAllowed() || hasAcceptedHandoff()) return false;
-      return applyOrdinaryHost(host);
-    } finally { dispatch.unlock(); }
-  }
-
-  private boolean applyOrdinaryHost(Member host) {
-    boolean localHost = host != null && stateManager.getLocal().equals(host);
-    if (localHost && !ordinaryElectionAllowed()) return false;
     net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
         net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
     if (recovery != null && host != null) {
-      if (recovery.requiresHandoffRouteStamp() &&
-          !stateManager.getDispatcher().membershipSnapshot().getMembers().contains(host)) return false;
       Database<?> database = stateManager.getLocal().equals(host) ? null
           : stateManager.getDatabaseCluster().getDatabaseByIp(getIp(host));
       boolean eligible = stateManager.getLocal().equals(host) ? recovery.isLocalEligible()
           : database != null && recovery.isEligible(database.getId());
-      if (!eligible) { this.host = null; this.readyElect = false; setState(NodeState.ready); return false; }
+      if (!eligible) { this.host = null; this.readyElect = false; setState(NodeState.ready); return; }
     }
-    if (localHost) {
-      boolean activate;
-      synchronized (roleLock) {
-        if (!ordinaryElectionAllowed()) return false;
-        this.host = host;
-        activate = state != NodeState.host;
-        if (activate) publishState(NodeState.host);
-        if (state != NodeState.host) {
-          this.host = null;
-          return false;
+    this.host = host;
+    if (host != null) {
+      if (stateManager.getLocal().equals(host)) {
+        if (!state.equals(NodeState.host)) {
+          setState(NodeState.host);
+          activeHostDb();
         }
-      }
-      if (activate) activeHostDb();
-    } else {
-      this.host = host;
-      if (host != null) {
+      } else {
         DatabaseCluster databaseCluster = stateManager.getDatabaseCluster();
         //补充将主节点直接加入活动数据库
         Database<?> hostDb = databaseCluster.getDatabaseByIp(getIp(host));
@@ -563,10 +515,11 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
 
         setState(NodeState.ready);
       }
+    } else {
+      //setState(NodeState.offline);
     }
     //选主结束
     readyElect = false;
-    return true;
   }
 
   private void activeHostDb() {
@@ -771,23 +724,6 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     Object recovery = stateManager.getExtContext(net.sf.hajdbc.dialect.h2.H2RecoveryRuntime.class.getName());
     if (recovery instanceof net.sf.hajdbc.dialect.h2.H2RecoveryRuntime)
       ((net.sf.hajdbc.dialect.h2.H2RecoveryRuntime<?, ?>) recovery).onHealthRound();
-    Lock dispatch = roleDispatch.readLock();
-    dispatch.lock();
-    try { runHealthRound(); } finally { dispatch.unlock(); }
-  }
-
-  private void runHealthRound() throws InterruptedException, StartFailException {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-    if (recovery != null && stateManager.getDatabaseCluster() instanceof net.sf.hajdbc.sql.DatabaseClusterImpl) {
-      net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?> cluster = (net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>) stateManager.getDatabaseCluster();
-      String owner = recovery.rejoinedOwnerDatabase();
-      if (owner != null && host == null && !isHost() && recoveryEligible()) {
-        observeRejoinedOwner(cluster, recovery, owner);
-      }
-      String target = recovery.rejoiningTarget();
-      if (target != null && isHost()) scheduleHandoffRejoin(cluster, target, System.nanoTime());
-    }
     if (!recoveryEligible()) {
       // 备库同步暂时撤销本机资格，不代表已确认的远端主机丢失。
       // 否则 COMMIT 后误重选会再次撤销本地激活；远端离开仍由 removed 清除。
@@ -795,9 +731,6 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
       if (!NodeState.ready.equals(state)) setState(NodeState.ready);
       return;
     }
-    // 已开窗的备机保留恢复/选主门禁。封写计时开始后不能再等待旧主状态 RPC。
-    boolean accepted = hasAcceptedHandoff();
-    if (accepted ? !isHost() : !ordinaryElectionAllowed()) return;
     if (NodeState.host.equals(state)) {
       watchHostNode();
     } else {
@@ -805,192 +738,10 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
   }
 
-  void scheduleHandoffRejoin(net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?> cluster, String target, long now) {
-    if (executorService.isShutdown() || (lastRejoinAttempt != 0 && now - lastRejoinAttempt < TimeUnit.SECONDS.toNanos(5))
-        || !rejoinInFlight.compareAndSet(false, true)) return;
-    try {
-      lastRejoinAttempt = now;
-      executorService.execute(() -> {
-        try {
-          if (!executorService.isShutdown() && isHost()) cluster.synchronizeReturningHandoffPeer(target);
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-        } catch (Exception failure) {
-          logger.warn("Protected H2 peer rejoin deferred for " + target, failure);
-        } finally { rejoinInFlight.set(false); }
-      });
-    } catch (RejectedExecutionException stopped) {
-      rejoinInFlight.set(false);
-      if (!executorService.isShutdown()) throw stopped;
-    }
-  }
-
-  private void observeRejoinedOwner(net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?> cluster,
-      net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery, String owner) {
-    Database<?> source = cluster.getDatabase(owner), local = cluster.getLocalDatabase();
-    Member peer = stateManager.getMember(source.getIp());
-    boolean ready = peer != null && !peer.equals(stateManager.getLocal()) && local != null
-        && !source.isLocal() && cluster.isHandoffRouteReady(owner) && cluster.isHandoffRouteReady(local.getId())
-        && stateManager.getDispatcher().membershipSnapshot().getMembers().contains(peer);
-    NodeHealth observed = ready ? getNodeHealth(peer) : null;
-    synchronized (roleLock) {
-      if (host != null || isHost() || !owner.equals(recovery.rejoinedOwnerDatabase())) return;
-      if (observed != null && observed.getState() == NodeState.host && observed.isRecoveryEligible()
-          && stateManager.getDispatcher().membershipSnapshot().getMembers().contains(peer)) {
-        host = peer;
-        readyElect = false;
-        publishState(NodeState.backup);
-      }
-    }
-  }
-
   private boolean recoveryEligible() {
     net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
         net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
     return recovery == null || recovery.isLocalEligible();
-  }
-
-  boolean ordinaryElectionAllowed() {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-    return recovery == null || recovery.allowsOrdinaryElection();
-  }
-
-  /** 开窗与本机 host 发布串行，持锁期间只做本地角色检查和文件落盘。 */
-  public void prepareHandoffStandby(long sequence, String operation) throws java.io.IOException {
-    // 已持久接受写权的节点不能再打开备机窗口。即使健康线程正在清理旧主，也要明确拒绝迟到请求。
-    if (hasAcceptedHandoff()) throw new java.io.IOException("The local H2 node has already accepted a handoff");
-    Lock dispatch = roleDispatch.writeLock();
-    if (!dispatch.tryLock()) throw new java.io.IOException("H2 standby health check in progress; retry before sealing");
-    try {
-      synchronized (roleLock) {
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = handoffCoordinator();
-        if (recovery.isPreparedStandby(sequence, operation)) return;
-        if (state != NodeState.backup || host == null || host.equals(stateManager.getLocal()))
-          throw new java.io.IOException("H2 handoff requires an established standby");
-        recovery.prepareHandoffStandby(sequence, operation);
-      }
-    } finally { dispatch.unlock(); }
-  }
-
-  private net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> handoffCoordinator() throws java.io.IOException {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-    if (recovery == null) throw new java.io.IOException("H2 handoff is unavailable");
-    return recovery;
-  }
-
-  boolean hasAcceptedHandoff() {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-    return recovery != null && recovery.hasAcceptedLocalHandoff();
-  }
-
-  boolean acceptedAndEligible(String operation) throws java.io.IOException {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = handoffCoordinator();
-    return recovery.isAcceptedLocalHandoff(operation) && recovery.isLocalEligible();
-  }
-
-  private void requireLocalHost() throws java.io.IOException {
-    if (state != NodeState.host || host == null || !host.equals(stateManager.getLocal()))
-      throw new java.io.IOException("H2 handoff requires the current local host");
-  }
-
-  public void prepareHandoffSource(long sequence, String operation) throws java.io.IOException {
-    Lock dispatch = roleDispatch.writeLock();
-    if (!dispatch.tryLock()) throw new java.io.IOException("H2 source health check in progress; retry before sealing");
-    try {
-      synchronized (roleLock) {
-        requireLocalHost();
-        handoffCoordinator().prepareHandoffSource(sequence, operation);
-      }
-    } finally { dispatch.unlock(); }
-  }
-
-  public String sealHandoff(long sequence, String operation) throws java.io.IOException {
-    net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = handoffCoordinator();
-    String existing = recovery.relinquishedReceipt(sequence, operation);
-    if (existing != null) return existing;
-    Lock dispatch = roleDispatch.writeLock();
-    if (!dispatch.tryLock()) throw new java.io.IOException("H2 source health check in progress; retry sealing");
-    try {
-      synchronized (roleLock) {
-        requireLocalHost();
-        return recovery.sealHandoff(sequence, operation);
-      }
-    } finally { dispatch.unlock(); }
-  }
-
-  public void cancelHandoffSource(long sequence, String operation) throws java.io.IOException {
-    Lock dispatch = roleDispatch.writeLock();
-    if (!dispatch.tryLock()) throw new java.io.IOException("H2 source health check in progress; retry cancellation");
-    try {
-      synchronized (roleLock) {
-        requireLocalHost();
-        handoffCoordinator().cancelHandoffSource(sequence, operation);
-      }
-    } finally { dispatch.unlock(); }
-  }
-
-  /** 接受写权与发布角色分别可重试。遇到仍在执行的旧角色处理立即报告尚未就绪。 */
-  public void publishAcceptedHandoff(String operation) throws java.io.IOException {
-    dispatchAcceptedHandoff(operation, false);
-  }
-
-  public boolean alreadyAcceptedHandoff(String receipt) throws java.io.IOException {
-    synchronized (roleLock) {
-      return completedHandoff != null && isHost() && host != null && host.equals(stateManager.getLocal())
-          && confirmsPublishedReceipt(completedHandoff, receipt);
-    }
-  }
-
-  boolean confirmsPublishedReceipt(String operation, String receipt) throws java.io.IOException {
-    return handoffCoordinator().confirmsPublishedReceipt(operation, receipt);
-  }
-
-  public void retryHandoffNotification(String operation) throws java.io.IOException {
-    dispatchAcceptedHandoff(operation, true);
-  }
-
-  private void dispatchAcceptedHandoff(String operation, boolean retry) throws java.io.IOException {
-    Lock dispatch = roleDispatch.writeLock();
-    if (!dispatch.tryLock()) throw new java.io.IOException("A health or role change is still running; retry this handoff");
-    try {
-      if (!acceptedAndEligible(operation))
-        throw new java.io.IOException("No matching eligible locally accepted handoff");
-      net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?> cluster =
-          (net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>)stateManager.getDatabaseCluster();
-      if (retry && (!operation.equals(publishedHandoff) || !isHost()))
-        throw new java.io.IOException("Handoff role has not been published");
-      cluster.prepareAcceptedHandoffRoutes(operation, stateManager.getLocalStateManager());
-      Lock read = cluster.getLockManager().readLock(null);
-      if (!read.tryLock()) throw new java.io.IOException("A restore or write lock still blocks local traffic");
-      try {
-        synchronized (roleLock) {
-          if (!acceptedAndEligible(operation))
-            throw new java.io.IOException("H2 handoff qualification changed");
-          if (!retry && operation.equals(publishedHandoff) && isHost()) {
-            enableAcceptedWrites(operation);
-            completedHandoff = operation;
-            return;
-          }
-          Member local = stateManager.getLocal();
-          if (local == null) throw new java.io.IOException("Local H2 member is unavailable");
-          NodeState old = state;
-          this.host = local;
-          this.readyElect = false;
-          this.state = NodeState.host;
-          cluster.notifyAcceptedHandoff(operation, old);
-          publishedHandoff = operation;
-          enableAcceptedWrites(operation);
-          completedHandoff = operation;
-        }
-      } finally { read.unlock(); }
-    } finally { dispatch.unlock(); }
-  }
-
-  void enableAcceptedWrites(String operation) throws java.io.IOException {
-    handoffCoordinator().enableAcceptedHandoffWrites(operation);
   }
 
 

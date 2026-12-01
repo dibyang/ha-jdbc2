@@ -39,7 +39,6 @@ public class LocalTransactionContext<Z, D extends Database<Z>> implements Transa
 {
 	final Durability<Z, D> durability;
 	private final Lock lock;
-	private final net.sf.hajdbc.dialect.h2.H2HandoffWrites.ConnectionWrites handoff;
 	private final TransactionIdentifierFactory<? extends Object> transactionIdFactory;
 	volatile Object transactionId;
 	
@@ -51,9 +50,6 @@ public class LocalTransactionContext<Z, D extends Database<Z>> implements Transa
 		this.lock = cluster.getLockManager().readLock(null);
 		this.durability = cluster.getDurability();
 		this.transactionIdFactory = cluster.getTransactionIdentifierFactory();
-		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-				net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(cluster);
-		this.handoff = recovery == null ? null : recovery.connectionWrites();
 	}
 	
 	/**
@@ -63,17 +59,9 @@ public class LocalTransactionContext<Z, D extends Database<Z>> implements Transa
 	@Override
 	public InvocationStrategy start(final InvocationStrategy strategy, final Connection connection) throws SQLException
 	{
-		if (this.transactionId != null && handoff == null) return strategy;
-		boolean autoCommit = connection.getAutoCommit();
-		InvocationStrategy write = startStrategy(strategy, autoCommit);
-		return handoff == null ? write : handoff.track(write, !autoCommit, false);
-	}
-
-	private InvocationStrategy startStrategy(final InvocationStrategy strategy, boolean autoCommit)
-	{
 		if (this.transactionId != null) return strategy;
 		
-		if (autoCommit)
+		if (connection.getAutoCommit())
 		{
 			return new InvocationStrategy()
 			{
@@ -184,16 +172,11 @@ public class LocalTransactionContext<Z, D extends Database<Z>> implements Transa
 	@Override
 	public void close()
 	{
-		if (handoff != null) handoff.close();
 		// Tsk, tsk... User neglected to commit/rollback transaction
 		if (this.transactionId != null)
 		{
 			this.unlock();
 		}
-	}
-
-	InvocationStrategy trackEnd(InvocationStrategy strategy, boolean terminal) {
-		return handoff == null ? strategy : handoff.track(strategy, !terminal, terminal);
 	}
 
 	void lock()

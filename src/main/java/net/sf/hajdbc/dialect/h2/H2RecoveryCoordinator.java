@@ -26,29 +26,22 @@ import net.sf.hajdbc.state.sync.H2RecoveryCommand.Status;
 public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
   private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();
   private final H2RecoveryStore store;
-  private final H2HandoffWrites writes;
-  private final boolean handoffEnabled;
   private final H2RecoveryParticipant<Z, D> participant;
   private final DistributedStateManager<Z, D> state;
   private final DistributedLockManager locks;
   private final DatabaseCluster<Z, D> cluster;
   private final ReentrantLock operationLock = new ReentrantLock();
   private volatile boolean discovered;
-  private volatile String legacyView;
   private volatile boolean stopped;
   private final Map<String, Long> settled = new HashMap<>();
+  private volatile String legacyView;
   private String observedView = "";
   private long nextCheck;
-  // 仅在本进程观测到整轮受保护同步后建立；重启不能重建连续双写证据。
-  private long qualifiedRevision = -1;
-  private Operation qualifiedRecovery;
 
   public H2RecoveryCoordinator(H2RecoveryStore store, H2RecoveryParticipant<Z, D> participant,
       DistributedStateManager<Z, D> state, DistributedLockManager locks) {
     this.store = store; this.participant = participant; this.state = state; this.locks = locks;
     this.cluster = state.getDatabaseCluster();
-    this.handoffEnabled = Boolean.getBoolean("ha-jdbc.h2-planned-handoff");
-    this.writes = H2HandoffWrites.forStore(store, handoffEnabled);
   }
 
   public static Session current(DatabaseCluster<?, ?> cluster) {
@@ -79,56 +72,10 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
 
   /** 调用方不再另取普通全局写锁，也不得在本方法返回后绕开决定再次直接 activate。 */
   public void synchronize(String target, Work work) throws Exception {
-    synchronize(target, work, null);
-  }
-
-  /** 供当前主机发起对已摘下的备库的本轮同步。窗口在取得操作锁后再次核对。 */
-  public String sourceWindowFor(String target) {
-    synchronized (store) {
-      if (writes == null || stopped || !discovered || !"SOURCE_OPEN".equals(store.handoffPhase())
-          || store.getLocalDatabase().equals(target) || !store.databases().contains(target)) return null;
-      return store.handoffSequence() + ":" + store.handoffOperation();
-    }
-  }
-
-  public void synchronize(String target, Work work, String requiredWindow) throws Exception {
-    synchronize(target, work, requiredWindow, false);
-  }
-
-  public String rejoiningTarget() {
-    return !stopped && discovered && writes != null ? store.rejoiningTarget() : null;
-  }
-
-  public String rejoinedOwnerDatabase() {
-    return !stopped && discovered ? store.rejoinedOwner() : null;
-  }
-
-  public void synchronizeRejoiningTarget(String target, Work work) throws Exception {
-    synchronize(target, work, null, true);
-  }
-
-  private void synchronize(String target, Work work, String requiredWindow, boolean rejoin) throws Exception {
     operationLock.lockInterruptibly();
     Operation operation = null;
-    H2HandoffReceipt grant = null;
-    boolean barrier = false;
     try {
       if (stopped || !discovered || CURRENT.get() != null) throw new IOException("H2 recovery coordinator is not ready");
-      if (requiredWindow != null && !requiredWindow.equals(sourceWindowFor(target)))
-        throw new IOException("The source H2 handoff window has changed");
-      if (target.equals(store.rejoiningTarget()) != rejoin)
-        throw new IOException("Returning H2 database requires the current owner rejoin operation");
-      if (rejoin) {
-        if (writes == null || cluster.getClusterHealth() == null || !cluster.getClusterHealth().isHost())
-          throw new IOException("Only the current H2 write owner can restore the retired database");
-        grant = store.handoffReceipt();
-        H2HandoffFenceEvidence.requireConfirmed(grant.operation, grant.encode());
-        requireRejoinMembers(collect(target), grant);
-        if (store.rejoinStarted(target) && store.target(target).intent.snapshot().decision == H2ActivationIntent.Decision.COMMIT)
-          writes.restoreRejoinBarrier();
-        else if (!writes.beginRejoin()) throw new IOException("H2 writes are still running");
-        barrier = true;
-      }
       Snapshot previous = reconcileTarget(target);
       H2ActivationIntent.Snapshot latest = latest(previous);
       if (!latest.allApplied && !previous.databases.keySet().containsAll(latest.databases))
@@ -137,28 +84,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
         if (reply.running || !reply.intent.finished || reply.intent.epoch != latest.epoch
             || reply.intent.decision != latest.decision) throw new IOException("Previous H2 recovery is unresolved");
       }
-      if (rejoin && store.rejoinStarted(target)) {
-        if (latest.decision == H2ActivationIntent.Decision.COMMIT && latest.allApplied) {
-          closeRejoin(grant, previous, latest);
-          return;
-        }
-        // 已证实双方终止才可换代；同一失败实例不由健康周期重复清库。
-        if (latest.decision != H2ActivationIntent.Decision.ABORT || !latest.allApplied
-            || latest.participants.contains(MembershipSnapshot.memberId(previous.databases.get(target).localState)))
-          throw new IOException("A resolved abort and a new H2 returning member are required for a fresh restore");
-        for (Reply vote : previous.responses.values()) {
-          if (!vote.intent.allApplied || !latest.operation.equals(vote.intent.operation))
-            throw new IOException("Both H2 members must acknowledge the aborted recovery");
-        }
-      }
       Reply targetReply = previous.databases.get(target);
       if (targetReply == null || !previous.databases.containsKey(store.getLocalDatabase())) throw new IOException("H2 source or target member is unavailable");
-      boolean handoffWindow = writes != null && "SOURCE_OPEN".equals(store.handoffPhase());
-      String expectedWindow = handoffWindow ? store.handoffSequence() + ":" + store.handoffOperation() : null;
-      if (requiredWindow != null && !requiredWindow.equals(expectedWindow))
-        throw new IOException("The source H2 handoff window changed during recovery discovery");
-      if (handoffWindow && !expectedWindow.equals(targetReply.standbyWindow))
-        throw new IOException("H2 standby must acknowledge the same handoff window before recovery");
       long epoch = Math.max(latest.epoch, targetReply.operationEpoch);
       if (epoch == Long.MAX_VALUE) throw new IOException("H2 recovery epoch exhausted");
       operation = new Operation(target, store.target(target).identity, store.getLocalDatabase(), epoch + 1,
@@ -168,7 +95,6 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       Reply prepared = participant.handle(H2RecoveryCommand.prepare(operation));
       if (prepared.status != Status.PREPARED) throw new IOException("Local H2 recovery prepare failed");
       Snapshot preparedAll = broadcast(H2RecoveryCommand.prepare(operation), previous, Status.PREPARED);
-      long writeBaseline = handoffWindow ? writes.recoveryBaseline() : -1;
       Session session = new Session(this, operation, preparedAll);
       CURRENT.set(session);
       work.run();
@@ -176,19 +102,7 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       H2ActivationIntent.Snapshot committed = participant.decide(operation, session.restored);
       broadcast(H2RecoveryCommand.apply(target, operation.targetIdentity, committed), preparedAll, Status.DECIDED);
       H2ActivationIntent.Snapshot completed = participant.allApplied(target, operation.epoch, operation.id);
-      Snapshot confirmed = broadcast(H2RecoveryCommand.apply(target, operation.targetIdentity, completed), preparedAll, Status.DECIDED);
-      if (rejoin) closeRejoin(grant, confirmed, completed);
-      if (handoffWindow && operation.databases.equals(store.databases())) {
-        final String window = store.handoffOperation();
-        final long sequence = store.handoffSequence();
-        if (expectedWindow.equals(confirmed.databases.get(target).standbyWindow)
-            && writes.qualify(writeBaseline, () -> revokeQualification(sequence, window, target))) {
-          qualifiedRecovery = operation;
-          qualifiedRevision = writeBaseline;
-        } else {
-          revokeQualification(sequence, window, target);
-        }
-      }
+      broadcast(H2RecoveryCommand.apply(target, operation.targetIdentity, completed), preparedAll, Status.DECIDED);
     } catch (Exception | Error failure) {
       if (operation != null) {
         try {
@@ -203,63 +117,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       throw failure;
     } finally {
       CURRENT.remove();
-      try {
-        if (barrier && ("OWNER_CLOSED".equals(store.handoffPhase())
-            || ("ACCEPTED".equals(store.handoffPhase()) && (!store.rejoinStarted(target) || abortedRejoinCompleted(target)))))
-          writes.endRejoin();
-      } finally { operationLock.unlock(); }
+      operationLock.unlock();
     }
-  }
-
-  private boolean abortedRejoinCompleted(String database) throws IOException {
-    H2ActivationIntent.Snapshot record = store.target(database).intent.snapshot();
-    return record.decision == H2ActivationIntent.Decision.ABORT && record.finished && record.allApplied;
-  }
-
-  private void requireRejoinMembers(Snapshot view, H2HandoffReceipt grant) throws IOException {
-    Reply returning = view.databases.get(grant.source);
-    Reply owner = view.databases.get(grant.target);
-    if (view.databases.size() != 2 || returning == null || owner == null || !owner.localState.equals(state.getDispatcher().getLocal())
-        || !grant.encode().equals(returning.handoffReceipt) || !grant.encode().equals(owner.handoffReceipt)
-        || grant.owner.equals(MembershipSnapshot.memberId(returning.localState))
-        || !("RELINQUISHED".equals(returning.handoffPhase) || "REJOIN_CONFIRMED".equals(returning.handoffPhase)
-            || "STANDBY_CLOSED".equals(returning.handoffPhase)))
-      throw new IOException("Returning H2 member, receipt or owner does not match");
-  }
-
-  @SuppressWarnings({"rawtypes","unchecked"})
-  private Reply rejoinRequest(H2RecoveryCommand command, Snapshot view, Member peer) throws IOException {
-    requireViews(view.stateView, view.lockView);
-    Reply reply = (Reply) state.execute((net.sf.hajdbc.distributed.Command)command, peer);
-    if (reply == null || reply.status != Status.DECIDED || !reply.matchesViews(peer, view.stateView, view.lockView)
-        || !command.target.equals(reply.localDatabase) || !command.targetIdentity.equals(reply.targetIdentity)
-        || !command.handoffReceipt.equals(reply.handoffReceipt) || reply.rejoinProof == null)
-      throw new IOException("Missing or stale H2 rejoin acknowledgement");
-    requireViews(view.stateView, view.lockView);
-    return reply;
-  }
-
-  private void closeRejoin(H2HandoffReceipt grant, Snapshot view, H2ActivationIntent.Snapshot proof) throws Exception {
-    if (cluster.getClusterHealth() == null || !cluster.getClusterHealth().isHost())
-      throw new IOException("H2 rejoin owner changed before route closure");
-    requireRejoinMembers(view, grant);
-    H2HandoffFenceEvidence.requireConfirmed(grant.operation, grant.encode());
-    Member peer = view.databases.get(grant.source).localState;
-    // 固定此轮实际投票的两个成员。进程重启后可用原持久 COMMIT 续做，无须重发恢复 SQL。
-    Reply owner = view.databases.get(grant.target);
-    Operation vote = new Operation(grant.source, grant.sourceIdentity, grant.target, proof.epoch, proof.operation,
-        0, owner.localState, owner.localLock, view.stateView, view.lockView, view.databases.keySet());
-    Reply confirmed = rejoinRequest(H2RecoveryCommand.rejoin(H2RecoveryCommand.Action.CONFIRM_REJOIN,
-        vote, grant.encode(), null, proof), view, peer);
-    String decision = store.closeOwner(grant.sequence, grant.operation, confirmed.rejoinProof);
-    Reply closed = rejoinRequest(H2RecoveryCommand.rejoin(H2RecoveryCommand.Action.CLOSE_REJOIN,
-        vote, grant.encode(), decision, proof), view, peer);
-    if (!"STANDBY_CLOSED".equals(closed.handoffPhase) || !confirmed.rejoinProof.equals(closed.rejoinProof))
-      throw new IOException("H2 standby has not completed this rejoin");
-    requireViews(view.stateView, view.lockView);
-    if (!cluster.getClusterHealth().isHost()) throw new IOException("H2 rejoin owner no longer holds host role");
-    participant.finishRejoiningOwner(grant, confirmed.rejoinProof, proof);
-    writes.finishOwnerRejoin(store, grant.operation);
   }
 
   /** 状态通道启动后、恢复活动库和健康选主前调用；发现未决先安装本地写保护。 */
@@ -268,9 +127,6 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
     try {
       if (stopped) throw new IOException("H2 recovery coordinator is stopped");
       if (discoverLegacyPair(viewKey())) return;
-      String returning = store.rejoiningTarget();
-      if (writes != null && returning != null && store.rejoinStarted(returning) && !abortedRejoinCompleted(returning))
-        writes.restoreRejoinBarrier();
       for (String database : store.databases()) rememberSettled(database, reconcileTarget(database));
       observedView = viewKey();
       discovered = true;
@@ -342,166 +198,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
 
   public boolean isEligible(String database) { return discovered && !stopped && participant.isEligible(database); }
   public boolean isLocalEligible() { return isEligible(store.getLocalDatabase()); }
-  public boolean allowsOrdinaryElection() { return !stopped && store.allowsOrdinaryElection(); }
-  public void onOrdinaryRole(boolean host) {
-    if (!stopped && writes != null) writes.onOrdinaryRole(store, host);
-  }
-  public String getHandoffStatus() { return stopped ? "UNAVAILABLE" : store.handoffStatus(); }
-  public H2HandoffWrites.ConnectionWrites connectionWrites() { return writes == null ? null : writes.connection(); }
-  H2HandoffWrites handoffWrites() { return writes; }
-  public boolean tracksHandoffWrites() { return writes != null; }
-  public boolean requiresHandoffRouteStamp() {
-    return store.handoffSequence() > 0 || !"IDLE".equals(store.handoffPhase());
-  }
-  /** 标识该数据库当前恢复代次，使迟到的摘库操作能与重新入群后的实例区分。 */
-  public String getHandoffRouteStamp(String database) {
-    if (writes == null && !requiresHandoffRouteStamp()) return null;
-    try {
-      H2RecoveryStore.Target target = store.target(database);
-      H2ActivationIntent.Snapshot intent = target.intent.snapshot();
-      return target.identity + ":" + intent.epoch + ":" + intent.operation;
-    } catch (IOException failure) {
-      throw new IllegalStateException("H2 route identity unavailable", failure);
-    }
-  }
-  public void beforeUntrackedJdbcAccess() throws java.sql.SQLException {
-    if (writes != null) writes.beforeUntrackedAccess(store);
-  }
-  /** Manager 的已识别初始化 DDL 必须在开窗前执行结束。 */
-  public AutoCloseable beginStartupDdl() throws java.sql.SQLException {
-    if (writes == null) throw new java.sql.SQLException("H2 handoff write tracker unavailable");
-    return writes.beginStartupDdl(store);
-  }
-  private void revokeQualification(long sequence, String window, String target) throws IOException {
-    store.revokeSource(sequence, window);
-    // 即使前面的逐库策略给出了成功，也不能让已撤权的备库留在读路由里。
-    // 写跟踪锁内只剔除路由；普通 deactivate 会回调监听器，可能与角色锁形成反向等待。
-    cluster.getBalancer().remove(cluster.getDatabase(target));
-  }
-
-  public boolean allowsHandoffRoute(String database) { return store.allowsActivation(database); }
-
-  private void checkHandoffEnabled() throws IOException {
-    if (!handoffEnabled || stopped || !discovered || writes == null || usesLegacySync())
-      throw new IOException("Planned handoff requires a running enabled two-member H2 cluster");
-  }
-
-  public void prepareHandoffStandby(long sequence, String operation) throws IOException {
-    checkHandoffEnabled();
-    writes.openWindow(store, sequence, operation, false);
-  }
-
-  public boolean isPreparedStandby(long sequence, String operation) {
-    synchronized (store) {
-      return !stopped && "STANDBY_PENDING".equals(store.handoffPhase())
-          && sequence == store.handoffSequence() && operation != null && operation.equals(store.handoffOperation());
-    }
-  }
-
-  public String relinquishedReceipt(long sequence, String operation) throws IOException {
-    synchronized (store) {
-      if (stopped || !"RELINQUISHED".equals(store.handoffPhase())) return null;
-      H2HandoffReceipt receipt = store.handoffReceipt();
-      if (receipt.sequence != sequence || !receipt.operation.equals(operation)) throw new IOException("Stale H2 handoff request");
-      return receipt.encode();
-    }
-  }
-
-  public void prepareHandoffSource(long sequence, String operation) throws IOException {
-    checkHandoffEnabled();
-    if (!operationLock.tryLock()) throw new IOException("H2 recovery is busy");
-    try {
-      boolean existing = sequence == store.handoffSequence() && operation != null && operation.equals(store.handoffOperation());
-      writes.openWindow(store, sequence, operation, true);
-      if (!existing) { qualifiedRevision = -1; qualifiedRecovery = null; }
-    } finally { operationLock.unlock(); }
-  }
-
-  public String sealHandoff(long sequence, String operation) throws IOException {
-    checkHandoffEnabled();
-    if (!operationLock.tryLock()) throw new IOException("H2 recovery is busy");
-    try {
-      if (operation == null || sequence != store.handoffSequence() || !operation.equals(store.handoffOperation()))
-        throw new IOException("H2 handoff window does not match");
-      if ("RELINQUISHED".equals(store.handoffPhase())) return store.handoffReceipt().encode();
-      Operation sync = qualifiedRecovery;
-      if (sync == null || qualifiedRevision < 0) throw new IOException("Fresh two-member H2 synchronization required");
-      requireViews(sync.stateView, sync.lockView);
-      H2ActivationIntent.Snapshot proof = store.sourceRecovery(operation);
-      if (proof.epoch != sync.epoch || !proof.operation.equals(sync.id)) throw new IOException("H2 recovery qualification changed");
-      if (!cluster.getBalancer().contains(cluster.getDatabase(sync.target))
-          || !cluster.getBalancer().contains(cluster.getDatabase(store.getLocalDatabase())))
-        throw new IOException("H2 handoff requires both active write participants");
-      H2HandoffReceipt receipt = H2HandoffReceipt.issue(cluster.getId(), store.getLocalDatabase(),
-          store.target(store.getLocalDatabase()).identity, sync.target, sync.targetIdentity, sequence, operation, proof);
-      writes.beginSourceDrain(store, operation, qualifiedRevision);
-      if (!writes.trySeal(qualifiedRevision)) throw new IOException("H2 handoff is draining or qualification was revoked");
-      requireViews(sync.stateView, sync.lockView);
-      store.relinquish(receipt);
-      return receipt.encode();
-    } finally { operationLock.unlock(); }
-  }
-
-  public void cancelHandoffSource(long sequence, String operation) throws IOException {
-    checkHandoffEnabled();
-    if (!operationLock.tryLock()) throw new IOException("H2 recovery is busy");
-    try {
-      String local = store.getLocalDatabase();
-      if (!cluster.getBalancer().contains(cluster.getDatabase(local)) || !isLocalEligible())
-        throw new IOException("Local H2 source is not eligible to continue serving");
-      if (!(cluster instanceof net.sf.hajdbc.sql.DatabaseClusterImpl)) throw new IOException("H2 source routing unavailable");
-      writes.cancelSource(store, sequence, operation,
-          () -> ((net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?>) cluster).retainCancelledHandoffSource(operation, local));
-      qualifiedRecovery = null;
-      qualifiedRevision = -1;
-    } finally { operationLock.unlock(); }
-  }
-
-  public String acceptHandoff(String encoded) throws IOException {
-    checkHandoffEnabled();
-    if (!operationLock.tryLock()) throw new IOException("H2 recovery is busy");
-    try {
-      H2HandoffReceipt receipt = H2HandoffReceipt.parse(encoded);
-      H2HandoffFenceEvidence.requireConfirmed(receipt.operation, encoded);
-      store.accept(receipt);
-      return receipt.operation;
-    } finally { operationLock.unlock(); }
-  }
-
-  /** 只确认已完成操作的原始交权凭据；不会重新接受、改变路由或写入恢复记录。 */
-  public boolean confirmsPublishedReceipt(String operation, String encoded) throws IOException {
-    if (!handoffEnabled || stopped || !discovered || operation == null || encoded == null) return false;
-    synchronized (store) {
-      String phase = store.handoffPhase();
-      if (!("ACCEPTED".equals(phase) || "OWNER_CLOSING".equals(phase) || "OWNER_CLOSED".equals(phase))
-          || !operation.equals(store.handoffOperation()) || !encoded.equals(store.durableReceipt())) return false;
-      H2HandoffFenceEvidence.requireConfirmed(operation, encoded);
-      return true;
-    }
-  }
-
-  public boolean hasAcceptedLocalHandoff() {
-    return !stopped && discovered && store.rejoiningTarget() != null;
-  }
-
-  public boolean isAcceptedLocalHandoff(String operation) {
-    if (!hasAcceptedLocalHandoff() || operation == null || !operation.equals(store.handoffOperation())) return false;
-    try {
-      H2HandoffReceipt receipt = store.handoffReceipt();
-      H2HandoffFenceEvidence.requireConfirmed(operation, receipt.encode());
-      store.accept(receipt);
-      return true;
-    } catch (IOException failure) { return false; }
-  }
-  public void enableAcceptedHandoffWrites(String operation) throws IOException {
-    checkHandoffEnabled();
-    if (!isAcceptedLocalHandoff(operation) || cluster.getBalancer().size() != 1
-        || !cluster.getBalancer().contains(cluster.getDatabase(store.getLocalDatabase())))
-      throw new IOException("H2 handoff requires the accepted local database as its only route");
-    writes.allowAcceptedLocalWrites(store, operation);
-  }
-  public boolean isApplying(String database) { return !stopped && store.allowsHandoffApply(database) && participant.isApplying(database); }
-  public void stop() throws IOException { stopped = true; discovered = false; if (writes != null) writes.stop(); participant.stop(); }
+  public boolean isApplying(String database) { return !stopped && participant.isApplying(database); }
+  public void stop() throws IOException { stopped = true; discovered = false; participant.stop(); }
 
   private Snapshot reconcileTarget(String database) throws Exception {
     Snapshot snapshot = collect(database);
@@ -531,27 +229,6 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
 
   private Snapshot broadcast(H2RecoveryCommand command, Snapshot expected, Status status) throws IOException {
     requireViews(expected.stateView, expected.lockView);
-    if (command.evidence != null && command.evidence.decision == H2ActivationIntent.Decision.COMMIT
-        && "ACCEPTED".equals(store.handoffPhase()) && !store.getLocalDatabase().equals(command.target)
-        && store.getLocalDatabase().equals(command.evidence.ownerDatabase)) {
-      // 受限旧主 A 必须先确认已应用新恢复，才可在 B 上把 A 加回路由。
-      // 后面的广播仍逐项核对双端，重复 APPLY 不重新执行恢复 SQL。
-      Reply peer = expected.databases.get(command.target);
-      if (peer == null) throw new IOException("Rejoining H2 target member is unavailable");
-      @SuppressWarnings({"unchecked","rawtypes"})
-      Reply applied = (Reply) state.execute((net.sf.hajdbc.distributed.Command)command, peer.localState);
-      if (applied == null || applied.status != Status.DECIDED
-          || !applied.matchesViews(peer.localState, expected.stateView, expected.lockView)
-          || !command.target.equals(applied.localDatabase) || !command.targetIdentity.equals(applied.targetIdentity)
-          || applied.intent == null || !applied.intent.finished
-          || applied.intent.decision != H2ActivationIntent.Decision.COMMIT
-          || applied.intent.epoch != command.evidence.epoch || !applied.intent.operation.equals(command.evidence.operation)
-          || !applied.intent.digest.equals(command.evidence.digest)
-          || applied.intent.restoredGeneration != command.evidence.restoredGeneration
-          || (command.evidence.allApplied && !applied.intent.allApplied))
-        throw new IOException("Rejoining H2 target has not applied the current recovery");
-      requireViews(expected.stateView, expected.lockView);
-    }
     Snapshot result = validate(command.target, expected.stateView, expected.lockView, all(command), status);
     for (Reply reply : result.responses.values()) {
       H2ActivationIntent.Snapshot record = reply.intent;

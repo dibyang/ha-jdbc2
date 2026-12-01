@@ -84,26 +84,6 @@ public class H2RestoreWriteFenceTest {
     }
   }
 
-  @Test public void rejoinRetainsPhysicalLockAcrossCommitAckAndLateUnlock() throws Exception {
-    SemaphoreLockManager locks = new SemaphoreLockManager(false);
-    try (H2ActivationIntent intent = new H2ActivationIntent(create(), "cluster/target")) {
-      H2RestoreWriteFence fence = new H2RestoreWriteFence(intent, (WriteLock) locks.writeLock(null));
-      fence.prepare(1, "rejoin", "source", SHA, members());
-      fence.retainForRejoin();
-      fence.decideAndApply(1, "rejoin", H2ActivationIntent.Decision.COMMIT, 1, () -> { });
-      try { fence.finishRejoin(1, "rejoin"); fail(); } catch (IOException expected) { }
-      intent.allApplied(1, "rejoin");
-      assertFalse(fence.requestRelease(1, "rejoin"));
-      try { fence.finishRejoin(1, "old"); fail(); } catch (IOException expected) { }
-      assertFalse(locks.readLock(null).tryLock());
-      fence.decideAndApply(1, "rejoin", H2ActivationIntent.Decision.COMMIT, 1, () -> fail());
-      assertTrue(fence.isHeld());
-      fence.finishRejoin(1, "rejoin");
-      assertTrue(locks.readLock(null).tryLock());
-      locks.readLock(null).unlock();
-    }
-  }
-
   @Test public void oldReleaseCannotUnlockNewOperationAndOldCommitCannotApply() throws Exception {
     Path file = create();
     SemaphoreLockManager locks = new SemaphoreLockManager(false);

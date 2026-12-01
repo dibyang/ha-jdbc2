@@ -38,8 +38,6 @@ public class DeactivationCommand<Z, D extends Database<Z>> extends StateCommand<
 	@Override
 	protected boolean execute(DatabaseCluster<Z, D> cluster, StateManager stateManager, D database)
 	{
-		if (cluster instanceof net.sf.hajdbc.sql.DatabaseClusterImpl)
-			return ((net.sf.hajdbc.sql.DatabaseClusterImpl<Z,D>)cluster).applyRemoteDatabaseEvent(database, stateManager, routeStamp(), false);
 		return cluster.deactivate(database, stateManager);
 	}
 }

@@ -17,7 +17,6 @@ import net.sf.hajdbc.distributed.Member;
 import net.sf.hajdbc.distributed.jgroups.AddressMember;
 import net.sf.hajdbc.exception.StartFailException;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
-import net.sf.hajdbc.state.distributed.NodeState;
 import net.sf.hajdbc.util.HaJdbcPaths;
 
 import org.jgroups.Address;
@@ -99,128 +98,6 @@ public class ClusterHealthImplTest
 
 		Assert.assertTrue(executorService(health, "scheduledService").isShutdown());
 		Assert.assertTrue(executorService(health, "executorService").isShutdown());
-	}
-
-	@Test
-	public void pendingStandbyRejectsLateHostCommandAndDirectPromotion() {
-		DistributedStateManager manager = stateManager();
-		Member local = new AddressMember(UUID.randomUUID());
-		when(manager.getLocal()).thenReturn(local);
-		ClusterHealthImpl health = new ClusterHealthImpl(manager) {
-			@Override boolean ordinaryElectionAllowed() { return false; }
-		};
-		try {
-			health.setState(NodeState.backup);
-			health.host(local, 1L);
-			health.setState(NodeState.host);
-			Assert.assertEquals(NodeState.backup, health.getState());
-			Assert.assertNull(health.getHost());
-		} finally {
-			health.stop();
-		}
-	}
-
-	@Test
-	public void acceptedHostSchedulesOneRejoinAndQueuedWorkChecksRoleAgain() throws Exception {
-		java.util.concurrent.atomic.AtomicBoolean host = new java.util.concurrent.atomic.AtomicBoolean(true);
-		ClusterHealthImpl health = new ClusterHealthImpl(stateManager()) {
-			@Override public boolean isHost() { return host.get(); }
-		};
-		net.sf.hajdbc.sql.DatabaseClusterImpl<?, ?> cluster = mock(net.sf.hajdbc.sql.DatabaseClusterImpl.class);
-		ExecutorService original = executorService(health, "executorService");
-		ExecutorService controlled = mock(ExecutorService.class);
-		java.util.List<Runnable> queued = new java.util.ArrayList<>();
-		org.mockito.Mockito.doAnswer(invocation -> {
-			queued.add((Runnable) invocation.getArguments()[0]);
-			return null;
-		}).when(controlled).execute(org.mockito.Mockito.any(Runnable.class));
-		Field executor = ClusterHealthImpl.class.getDeclaredField("executorService");
-		executor.setAccessible(true);
-		executor.set(health, controlled);
-		long seconds = java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
-		try {
-			health.scheduleHandoffRejoin(cluster, "A", seconds);
-			health.scheduleHandoffRejoin(cluster, "A", 7 * seconds);
-			Assert.assertEquals(1, queued.size());
-			queued.remove(0).run();
-			verify(cluster).synchronizeReturningHandoffPeer("A");
-			health.scheduleHandoffRejoin(cluster, "A", 5 * seconds);
-			Assert.assertTrue(queued.isEmpty());
-			health.scheduleHandoffRejoin(cluster, "A", 6 * seconds);
-			host.set(false);
-			queued.remove(0).run();
-			verify(cluster).synchronizeReturningHandoffPeer("A");
-		} finally {
-			health.stop();
-			original.shutdown();
-		}
-	}
-
-	@Test
-	@SuppressWarnings("unchecked")
-	public void acceptedHandoffPublishesAfterLocalRouteAndLockChecksAndOnlyRetriesNoticeExplicitly() throws Exception {
-		DistributedStateManager manager = stateManager();
-		net.sf.hajdbc.sql.DatabaseClusterImpl cluster = mock(net.sf.hajdbc.sql.DatabaseClusterImpl.class);
-		when(manager.getDatabaseCluster()).thenReturn(cluster);
-		Member local = new AddressMember(UUID.randomUUID());
-		when(manager.getLocal()).thenReturn(local);
-		net.sf.hajdbc.lock.LockManager locks = mock(net.sf.hajdbc.lock.LockManager.class);
-		java.util.concurrent.locks.Lock ordinaryRead = mock(java.util.concurrent.locks.Lock.class);
-		when(cluster.getLockManager()).thenReturn(locks);
-		when(locks.readLock(null)).thenReturn(ordinaryRead);
-		when(ordinaryRead.tryLock()).thenReturn(false, true);
-		net.sf.hajdbc.state.StateManager localState = mock(net.sf.hajdbc.state.StateManager.class);
-		when(manager.getLocalStateManager()).thenReturn(localState);
-		String operation = java.util.UUID.randomUUID().toString();
-		java.util.concurrent.atomic.AtomicInteger enables = new java.util.concurrent.atomic.AtomicInteger();
-		ClusterHealthImpl health = new ClusterHealthImpl(manager) {
-			@Override boolean acceptedAndEligible(String op) { return operation.equals(op); }
-			@Override void enableAcceptedWrites(String op) throws java.io.IOException {
-				if (enables.getAndIncrement() == 0) Assert.assertFalse(alreadyAcceptedHandoff("full-receipt"));
-				Assert.assertEquals(operation, op); Assert.assertTrue(isHost());
-			}
-			@Override boolean confirmsPublishedReceipt(String op, String receipt) {
-				return operation.equals(op) && "full-receipt".equals(receipt);
-			}
-			@Override boolean hasAcceptedHandoff() { return true; }
-			@Override boolean ordinaryElectionAllowed() { return false; }
-		};
-		try {
-			health.setState(NodeState.backup);
-			try { health.publishAcceptedHandoff("stale"); Assert.fail(); }
-			catch (java.io.IOException expected) { Assert.assertFalse(health.isHost()); }
-			try { health.publishAcceptedHandoff(operation); Assert.fail(); }
-			catch (java.io.IOException expected) { Assert.assertFalse(health.isHost()); }
-			verify(cluster, never()).notifyAcceptedHandoff(operation, NodeState.backup);
-			health.publishAcceptedHandoff(operation);
-			Assert.assertTrue(health.isHost());
-			Assert.assertEquals(local, health.getHost());
-			org.mockito.InOrder sequence = org.mockito.Mockito.inOrder(cluster, ordinaryRead);
-			sequence.verify(cluster, org.mockito.Mockito.atLeastOnce()).prepareAcceptedHandoffRoutes(operation, localState);
-			sequence.verify(ordinaryRead).tryLock();
-			sequence.verify(cluster).notifyAcceptedHandoff(operation, NodeState.backup);
-			sequence.verify(ordinaryRead).unlock();
-			Field dispatchField = ClusterHealthImpl.class.getDeclaredField("roleDispatch");
-			dispatchField.setAccessible(true);
-			java.util.concurrent.locks.Lock inFlightHealthRound =
-					((java.util.concurrent.locks.ReadWriteLock) dispatchField.get(health)).readLock();
-			inFlightHealthRound.lock();
-			try {
-				Assert.assertTrue(health.alreadyAcceptedHandoff("full-receipt"));
-				Assert.assertFalse(health.alreadyAcceptedHandoff("different-receipt"));
-				Assert.assertEquals(1, enables.get());
-			} finally { inFlightHealthRound.unlock(); }
-			health.host(new AddressMember(UUID.randomUUID()), 1L);
-			health.removed(new AddressMember(UUID.randomUUID()));
-			Assert.assertEquals(local, health.getHost());
-			health.publishAcceptedHandoff(operation);
-			verify(cluster).notifyAcceptedHandoff(operation, NodeState.backup);
-			verify(cluster, never()).notifyAcceptedHandoff(operation, NodeState.host);
-			health.retryHandoffNotification(operation);
-			verify(cluster).notifyAcceptedHandoff(operation, NodeState.host);
-		} finally {
-			health.stop();
-		}
 	}
 
 	@Test

@@ -51,7 +51,6 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 	protected final Logger logger = LoggerFactory.getLogger(this.getClass());
 	private final Class<T> proxyClass;
 	private final F proxyFactory;
-	private volatile boolean startupDdlPrepared;
 	
 	protected AbstractInvocationHandler(Class<T> targetClass, F proxyFactory)
 	{
@@ -75,31 +74,6 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 			throw new SQLException(Messages.CLUSTER_NOT_ACTIVE.getMessage(cluster));
 		}
 		
-		String name = method.getName();
-		boolean usesPreparedDdl = startupDdlPrepared && (name.startsWith("execute") || name.equals("addBatch"));
-		if (usesPreparedDdl || H2HandoffJdbcAccess.inspect(method)) {
-			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = H2HandoffJdbcAccess.active(cluster);
-			if (recovery != null) {
-				boolean prepares = name.equals("prepareStatement");
-				boolean knownDdl = (prepares || name.equals("executeUpdate")) && method.getParameterCount() == 1
-						&& args[0] instanceof String && H2HandoffJdbcAccess.startupTable((String) args[0]);
-				if (knownDdl || usesPreparedDdl && name.equals("executeUpdate") && method.getParameterCount() == 0) {
-					try (AutoCloseable guard = recovery.beginStartupDdl()) {
-						Object result = this.invokeOnProxy(this.proxyClass.cast(proxy), method, args);
-						if (prepares) {
-							// 标记真实 HA 语句代理；跨窗口保留的对象每次执行仍须重新准入。
-							AbstractInvocationHandler<?, ?, ?, ?, ?> handler = (AbstractInvocationHandler<?, ?, ?, ?, ?>)
-									java.lang.reflect.Proxy.getInvocationHandler(result);
-							handler.startupDdlPrepared = true;
-						}
-						return result;
-					}
-				}
-				if (usesPreparedDdl) recovery.beforeUntrackedJdbcAccess();
-				return H2HandoffJdbcAccess.invoke(proxy, method, args, recovery::beforeUntrackedJdbcAccess,
-						() -> this.invokeOnProxy(this.proxyClass.cast(proxy), method, args));
-			}
-		}
 		return this.invokeOnProxy(this.proxyClass.cast(proxy), method, args);
 	}
 
@@ -111,18 +85,8 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 
 		//this.logger.log(Level.INFO, "Invoking {0} using {1}", method, strategy);
 		StopWatch stopWatch = StopWatch.createStarted();
-		if (strategy instanceof net.sf.hajdbc.dialect.h2.H2HandoffWrites.TrackedStrategy) {
-			return ((net.sf.hajdbc.dialect.h2.H2HandoffWrites.TrackedStrategy) strategy).invokeAndFinish(
-					this.proxyFactory, invoker, (original, results) ->
-							this.finishInvocation(proxy, method, parameters, original, invoker, stopWatch, results));
-		}
 		SortedMap<D, R> results = strategy.invoke(this.proxyFactory, invoker);
-		return this.finishInvocation(proxy, method, parameters, strategy, invoker, stopWatch, results);
-	}
 
-	private <R> R finishInvocation(T proxy, Method method, Object[] parameters, InvocationStrategy strategy,
-			Invoker<Z, D, T, R, E> invoker, StopWatch stopWatch, SortedMap<D, R> results) throws E
-	{
 		if(Tracer.invoke.isTrace()) {
 			List<String> ps = new ArrayList<>();
 			if(parameters!=null){
