@@ -74,6 +74,7 @@ public class DbRestore {
           // 客户端重启不能证明服务端 SQL 已退出；由同一数据库会话持有物理互斥。
           // 模式 1 不驱逐既有连接，关闭本连接自动释放，失败绝不能跳过独占直接 DROP。
           statTarget.execute("SET EXCLUSIVE 1");
+          progress.verifyTarget(connection);
           stage = Stage.BACKUP; progress.before(stage);
           String bakPath = getBakPath(database.getLocation());
           //更改为数据库sql文件
@@ -83,7 +84,18 @@ public class DbRestore {
           stage = Stage.DROP; progress.before(stage);
           statTarget.execute("DROP ALL OBJECTS");
           stage = Stage.IMPORT; progress.before(stage);
-          statTarget.execute("RUNSCRIPT FROM '" + file.getPath().replace("'", "''") + "'");
+          try {
+            statTarget.execute("RUNSCRIPT FROM '" + file.getPath().replace("'", "''") + "'");
+          } catch (java.sql.SQLException failure) {
+            // 只采信本次独占会话回滚 DML 后留下的真实结构和数据，不重连猜测失败残留。
+            try {
+              connection.rollback();
+              progress.importFailed(connection);
+            } catch (Exception secondary) {
+              if (secondary != failure) failure.addSuppressed(secondary);
+            }
+            throw failure;
+          }
           stage = Stage.COMMIT; progress.before(stage);
           connection.commit();
           stopWatch.stop();
@@ -140,6 +152,8 @@ public class DbRestore {
   @FunctionalInterface interface Progress {
     void before(Stage stage) throws java.io.IOException;
     default void backupCreated(String path) throws java.io.IOException { }
+    default void verifyTarget(Connection connection) throws java.sql.SQLException { }
+    default void importFailed(Connection connection) throws Exception { }
   }
   /** 本机保留原始根因；远端回包只发送阶段，不把任意异常对象作为协议字段。 */
   static final class Result {

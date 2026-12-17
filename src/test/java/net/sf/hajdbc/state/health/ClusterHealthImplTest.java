@@ -136,6 +136,39 @@ public class ClusterHealthImplTest
 	}
 
 	@Test
+	public void legacyHealthQueryWaitsForRecoveryBeforeReportingReady() throws Exception
+	{
+		// 3.6.70 的序列化描述符为 UID 1、零字段。
+		java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+		try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+			out.writeInt(0xaced0005);
+			out.writeShort(0x7372);
+			out.writeUTF(NodeHealthCommand.class.getName());
+			out.writeLong(1L);
+			out.writeByte(2);
+			out.writeShort(0);
+			out.writeShort(0x7870);
+		}
+		NodeHealthCommand legacy = net.sf.hajdbc.util.Objects.deserialize(bytes.toByteArray());
+		NodeHealthCommand current = net.sf.hajdbc.util.Objects.deserialize(
+				net.sf.hajdbc.util.Objects.serialize(new NodeHealthCommand()));
+		DistributedStateManager context = mock(DistributedStateManager.class);
+		ClusterHealth health = mock(ClusterHealth.class);
+		when(context.getHealth()).thenReturn(health);
+		for (boolean eligible : new boolean[] {false, true}) {
+			for (net.sf.hajdbc.state.distributed.NodeState state : net.sf.hajdbc.state.distributed.NodeState.values()) {
+				NodeHealth snapshot = new NodeHealth();
+				snapshot.setState(state);
+				snapshot.setRecoveryEligible(eligible);
+				when(health.getNodeHealth()).thenReturn(snapshot);
+				Assert.assertEquals(state, current.execute(context).getState());
+				Assert.assertEquals(!eligible && state == net.sf.hajdbc.state.distributed.NodeState.ready
+						? net.sf.hajdbc.state.distributed.NodeState.offline : state, legacy.execute(context).getState());
+			}
+		}
+	}
+
+	@Test
 	public void healthWatchDogsUseConfiguredSystemFiles() throws Exception
 	{
 		File mounts = this.temporaryFolder.newFile("mounts");

@@ -336,7 +336,11 @@ public class H2RecoveryParticipantTest {
     assertEquals(H2ActivationIntent.Decision.PENDING, store.target(pendingId).intent.snapshot().decision);
     assertFalse(participant.isEligible(pendingId));
     assertFalse("Pending recovery must still exclude ordinary readers", rawLocks.readLock(null).tryLock());
-    if (decision == H2ActivationIntent.Decision.COMMIT) verify(cluster).activate(database, localState);
+    if (decision == H2ActivationIntent.Decision.COMMIT) {
+      verify(cluster, never()).activate(database, localState);
+      assertTrue(store.target(completedId).intent.snapshot().finished);
+      assertTrue(participant.isEligible(completedId));
+    }
     else {
       verify(cluster).deactivate(database, localState);
       assertTrue(store.target(completedId).intent.snapshot().finished);

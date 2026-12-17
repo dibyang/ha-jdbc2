@@ -15,6 +15,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.sf.hajdbc.Database;
 import net.sf.hajdbc.DatabaseCluster;
+import net.sf.hajdbc.DatabaseClusterConfiguration;
+import net.sf.hajdbc.MockDatabase;
+import net.sf.hajdbc.balancer.simple.SimpleBalancerFactory;
+import net.sf.hajdbc.cache.DatabaseMetaDataCacheFactory;
+import net.sf.hajdbc.cache.DatabaseMetaDataCache;
+import net.sf.hajdbc.sql.DatabaseClusterImpl;
 import net.sf.hajdbc.codec.Decoder;
 import net.sf.hajdbc.distributed.CommandDispatcher;
 import net.sf.hajdbc.distributed.CommandDispatcherFactory;
@@ -25,6 +31,9 @@ import net.sf.hajdbc.lock.distributed.DistributedLockManager;
 import net.sf.hajdbc.lock.semaphore.SemaphoreLockManager;
 import net.sf.hajdbc.state.StateManager;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
+import net.sf.hajdbc.state.distributed.NodeState;
+import net.sf.hajdbc.state.health.ClusterHealth;
+import net.sf.hajdbc.state.health.NodeHealth;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand;
 import net.sf.hajdbc.state.sync.SyncMgr;
 import net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy;
@@ -56,6 +65,7 @@ public class H2RecoveryCoordinatorTest {
   private java.util.concurrent.ExecutorService executor;
   private java.util.concurrent.Future<H2RecoveryCommand.Reply> physical;
   private H2RecoveryCommand lastRestore;
+  private boolean changeTargetDuringDump;
   private static volatile boolean pause;
   private static volatile CountDownLatch entered, proceed;
 
@@ -112,6 +122,9 @@ public class H2RecoveryCoordinatorTest {
     }
   }
   private void synchronize() throws Exception {
+    synchronize(false);
+  }
+  private void synchronize(boolean automatic) throws Exception {
     source.coordinator.synchronize("target", () -> {
       SynchronizationContext context = mock(SynchronizationContext.class);
       when(context.getDatabaseCluster()).thenReturn(source.cluster);
@@ -119,6 +132,7 @@ public class H2RecoveryCoordinatorTest {
       H2Dialect dialect = new H2Dialect() {
         @Override public void dump(SynchronizationContext context, Database database, Decoder decoder, File file, boolean dataOnly) throws Exception {
           super.dump(context, database, decoder, file, dataOnly);
+          if (changeTargetDuringDump) execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (99)");
           if (asynchronousRestore) {
             Files.write(file.toPath(), "\nCALL RECOVERY_GATE();\n".getBytes(java.nio.charset.StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND);
             net.sf.hajdbc.util.ZipUtils.compressFile(file.getPath(), file.getPath() + ".zip");
@@ -128,7 +142,7 @@ public class H2RecoveryCoordinatorTest {
       when(context.getDecoder()).thenReturn(decoder); when(context.getDialect()).thenReturn(dialect);
       new DumpRestoreSynchronizationStrategy().synchronize(context);
       if (failAfterRestore) throw new IOException("Post-restore callback rejected the operation");
-    });
+    }, automatic);
     assertNull(H2RecoveryCoordinator.current(source.cluster));
   }
   private void expectFailure() throws Exception { try { synchronize(); fail("Unsafe restore succeeded"); } catch (Exception expected) { } }
@@ -281,6 +295,411 @@ public class H2RecoveryCoordinatorTest {
     assertFalse(source.coordinator.usesLegacySync());
   }
 
+  private Path pairDirectory;
+
+  private boolean migratingPair;
+  private void startPair() throws Exception {
+    pairDirectory = temporary.newFolder().toPath();
+    identities.remove("offline");
+    for (Node node : nodes.values()) {
+      node.coordinator.stop();
+      node.store.close();
+      reset(node.state, node.cluster);
+      node.start();
+    }
+    source.coordinator.discover();
+    target.coordinator.discover();
+  }
+
+  /** 重启保留真实 COMMIT，先让备端发现失败，再让主端收到空初始状态。 */
+  @Test(timeout = 30000) public void restartCannotRetainUnconfirmedRemoteRoute() throws Exception {
+    startPair();
+    configureRoutes(false);
+    execute(targetUrl, "DROP TABLE OLD_DATA");
+    synchronize();
+    for (Node node : nodes.values()) {
+      node.coordinator.stop();
+      node.store.close();
+    }
+    nodes.clear();
+    source = new Node("source");
+    target = new Node("target");
+    nodes.put(source.member, source);
+    nodes.put(target.member, target);
+    stateView = new MembershipSnapshot(source.member, 2, nodes.keySet());
+    lockView = new MembershipSnapshot(target.lockMember, 2, java.util.Collections.singleton(target.lockMember));
+    DatabaseClusterImpl replica = target.restartRoutes();
+    DatabaseClusterImpl host = source.restartRoutes();
+    try { target.coordinator.discover(); fail("Mismatched views"); }
+    catch (IOException expected) { assertEquals("Invalid H2 recovery member or result", expected.getMessage()); }
+    replay(replica, target, java.util.Collections.singleton("target"));
+    assertTrue(replica.getActiveDatabases().isEmpty());
+    lockView = new MembershipSnapshot(source.lockMember, 3, Arrays.asList(source.lockMember, target.lockMember));
+    source.coordinator.discover();
+    replay(host, source, java.util.Collections.emptySet());
+    target.coordinator.reconcile();
+    for (DatabaseClusterImpl cluster : Arrays.asList(host, replica)) {
+      cluster.activate(cluster.getDatabase("source"), mock(StateManager.class));
+    }
+    for (int i = 0; i < 3; i++) {
+      source.coordinator.reconcile();
+      target.coordinator.reconcile();
+    }
+    assertEquals(java.util.Collections.singleton("source"), replica.getActiveDatabases());
+    assertEquals(replica.getActiveDatabases(), host.getActiveDatabases());
+    assertEquals(1, restoreCalls.get());
+  }
+
+  private int targetConnections;
+
+  private NodeHealth createDisagreement() throws Exception {
+    startPair();
+    configureRoutes(false);
+    execute(targetUrl, "DROP TABLE OLD_DATA");
+    synchronize();
+    targetConnections = 0;
+    return configureRoutes(true);
+  }
+
+  private NodeHealth configureRoutes(boolean initiallyActive) throws Exception {
+    ClusterHealth health = mock(ClusterHealth.class);
+    when(source.state.getHealth()).thenReturn(health);
+    when(health.isHost()).thenReturn(true);
+    when(targetDb.getIp()).thenReturn("replica");
+    when(source.state.getMember("replica")).thenReturn(target.member);
+    NodeHealth peer = new NodeHealth();
+    peer.setState(NodeState.ready);
+    peer.setRecoveryEligible(true);
+    peer.setLocalDatabaseActive(false);
+    when(health.getNodeHealth(target.member)).thenReturn(peer);
+    when(source.cluster.getLocalDatabase()).thenReturn(sourceDb);
+    net.sf.hajdbc.balancer.Balancer balancer = mock(net.sf.hajdbc.balancer.Balancer.class);
+    when(source.cluster.getBalancer()).thenReturn(balancer);
+    when(balancer.contains(sourceDb)).thenReturn(true);
+    java.util.concurrent.atomic.AtomicBoolean active = new java.util.concurrent.atomic.AtomicBoolean(initiallyActive);
+    when(balancer.contains(targetDb)).thenAnswer(call -> active.get());
+    when(balancer.remove(targetDb)).thenAnswer(call -> active.getAndSet(false));
+    when(source.cluster.deactivate(targetDb, source.localState)).thenAnswer(call -> active.getAndSet(false));
+    when(source.cluster.deactivate(targetDb, source.state)).thenAnswer(call -> {
+      peer.setLocalDatabaseActive(false);
+      return active.getAndSet(false);
+    });
+    when(source.cluster.activate(targetDb, source.state)).thenAnswer(call -> {
+      peer.setLocalDatabaseActive(true);
+      return !active.getAndSet(true);
+    });
+    when(sourceDb.connect(any(), anyString())).thenAnswer(call -> DriverManager.getConnection(sourceUrl, "sa", ""));
+    org.mockito.Mockito.doAnswer(call -> {
+      targetConnections++;
+      return DriverManager.getConnection(targetUrl, "sa", "");
+    }).when(targetDb).connect(any(), anyString());
+    return peer;
+  }
+
+  @Test public void initialBaselineCannotOverwriteExistingIndependentData() throws Exception {
+    startPair();
+    configureRoutes(false);
+    for (int i = 0; i < 5; i++)
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(i * 3)));
+    assertRows(sourceUrl, 42);
+    try (Connection conn = DriverManager.getConnection(targetUrl, "sa", "");
+         Statement query = conn.createStatement();
+         java.sql.ResultSet rows = query.executeQuery("SELECT ID FROM OLD_DATA")) {
+      assertTrue(rows.next());
+      assertEquals(9, rows.getInt(1));
+    }
+    assertEquals(0, restoreCalls.get());
+    try { synchronize(false); fail("Management activation overwrote independent data"); }
+    catch (IOException expected) { assertTrue(expected.getMessage().contains("not empty")); }
+    assertEquals(0, restoreCalls.get());
+  }
+
+  @Test public void managementCannotRestoreFromStandbyOrIntoHost() throws Exception {
+    startPair();
+    NodeHealth peer = configureRoutes(false);
+    execute(targetUrl, "DROP TABLE OLD_DATA");
+    peer.setState(NodeState.host);
+    expectFailure();
+    peer.setState(NodeState.ready);
+    when(source.state.getHealth().isHost()).thenReturn(false);
+    expectFailure();
+    assertEquals(0, restoreCalls.get());
+  }
+
+  @Test public void restartAfterDropMarkerNeverAuthorizesAnIndependentWrite() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
+    assertTrue(samplePair());
+    // 在 DROP 日志持久化后、SQL 执行前断开，再让目标产生独立数据。
+    SyncMgr sync = source.state.getSyncMgr();
+    org.mockito.Mockito.doAnswer(call -> {
+      H2RecoveryCommand command = (H2RecoveryCommand) call.getArguments()[1];
+      H2RestoreJournal journal = target.store.target("target").journal;
+      H2RestoreJournal.Ticket ticket = journal.begin(command.operation.epoch, command.operation.id,
+          journal.getGeneration(), command.operation.id, command.digest);
+      journal.progress(ticket, "DROP");
+      journal.finish(ticket, false);
+      return null;
+    }).when(sync).executeOnce(any(), any());
+    try { synchronize(true); fail("Lost restore result"); } catch (Exception expected) { }
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES(99)");
+    for (Node node : nodes.values()) {
+      node.coordinator.stop();
+      node.store.close();
+      reset(node.state, node.cluster);
+      node.start();
+    }
+    source.coordinator.discover();
+    target.coordinator.discover();
+    configureRoutes(false).setRecoveryEligible(false);
+    assertEquals("DROP", target.store.target("target").journal.getStage());
+    assertTrue(source.store.target("target").intent.snapshot().allApplied);
+    assertFalse(samplePair());
+    expectFailure();
+    assertRows(targetUrl, 42, 99);
+  }
+
+  @Test public void abortedCatchUpRetriesOnlyWithOriginalTarget() throws Exception {
+    NodeHealth peer = createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
+    assertTrue(samplePair());
+    skipTargetBind = true;
+    try { synchronize(true); fail("Missing input binding"); } catch (Exception expected) { }
+    skipTargetBind = false;
+    source.coordinator.reconcile();
+    peer.setRecoveryEligible(false);
+    assertTrue(source.coordinator.allowAutomaticRestore("target"));
+    synchronize(true);
+    assertRows(targetUrl, 42, 43);
+    assertEquals(2, restoreCalls.get());
+  }
+
+  @Test public void emptyInitialTargetCanStillUseProtectedRestore() throws Exception {
+    startPair();
+    execute(targetUrl, "DROP TABLE OLD_DATA");
+    configureRoutes(false);
+    assertTrue(source.coordinator.allowAutomaticRestore("target", 0));
+    synchronize();
+    assertRows(targetUrl, 42);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void confirmedEqualPairRejoinsWithoutASecondRestore() throws Exception {
+    NodeHealth peer = createDisagreement();
+    assertFalse(source.coordinator.allowAutomaticRestore("target", 0));
+    assertFalse(source.cluster.getBalancer().contains(targetDb));
+    assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(3)));
+    assertFalse(peer.getLocalDatabaseActive());
+    assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(6)));
+    assertTrue(peer.getLocalDatabaseActive());
+    assertTrue(source.cluster.getBalancer().contains(targetDb));
+    assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(9)));
+    verify(source.cluster, times(1)).activate(targetDb, source.state);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void differentRowsStayIsolatedAcrossRepeatedAutomaticRounds() throws Exception {
+    createDisagreement();
+    execute(targetUrl, "UPDATE BUSINESS_DATA SET ID=43");
+    for (int i = 0; i < 8; i++) {
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(i * 3)));
+      assertFalse(source.cluster.getBalancer().contains(targetDb));
+    }
+    assertEquals(1, targetConnections);
+    assertRows(sourceUrl, 42);
+    assertRows(targetUrl, 43);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  private boolean samplePair() throws Exception {
+    assertFalse(source.coordinator.allowAutomaticRestore("target", 0));
+    assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(3)));
+    return source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(6));
+  }
+
+  @Test public void promotedBackupCanCatchUpItsUnchangedPredecessor() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (44)");
+    synchronize(true);
+    assertRows(targetUrl, 42, 43, 44);
+    assertEquals(2, restoreCalls.get());
+    assertTrue(target.coordinator.isEligible("target"));
+  }
+
+  @Test public void independentTargetWriteCannotBeDiscardedByNewHost() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (99)");
+    assertFalse(samplePair());
+    assertRows(targetUrl, 42, 99);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void exclusiveRestoreRechecksTargetAfterDumpBeforeDrop() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    changeTargetDuringDump = true;
+    try { synchronize(true); fail("Late target change"); }
+    catch (java.sql.SQLException expected) { assertTrue(expected.getCause() instanceof IOException); }
+    assertRows(targetUrl, 42, 99);
+    assertEquals(2, restoreCalls.get());
+    assertFalse(target.coordinator.isEligible("target"));
+    assertFalse(samplePair());
+  }
+
+  @Test public void temporaryViewGapDoesNotReplaceOriginalBaseline() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    source.coordinator.suspendHost();
+    source.coordinator.hostChanged(true);
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43);
+  }
+
+  @Test public void sameHostCanRecoverFormerReplicaDespiteUnorderedRows() throws Exception {
+    createDisagreement();
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (41)");
+    execute(targetUrl, "DELETE FROM BUSINESS_DATA", "INSERT INTO BUSINESS_DATA VALUES (41), (42)");
+    assertTrue(source.coordinator.removeReplica("target"));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 41, 42, 43);
+  }
+
+  @Test public void additionalDuplicateInTargetIsNotAnEquivalentBaseline() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (42)");
+    assertFalse(samplePair());
+    assertRows(targetUrl, 42, 42);
+  }
+
+  @Test(timeout = 30000) public void pendingWriteCannotBeUsedAsRemovalBaseline() throws Exception {
+    createDisagreement();
+    java.util.concurrent.locks.Lock transaction = source.raw.readLock(null);
+    transaction.lock();
+    try {
+      assertTrue(source.coordinator.removeReplica("target"));
+    } finally { transaction.unlock(); }
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
+    assertFalse(samplePair());
+    assertRows(targetUrl, 42);
+    assertTrue(source.raw.writeLock(null).tryLock());
+    source.raw.writeLock(null).unlock();
+  }
+
+  @Test public void targetChangeAfterSamplingBlocksRestoreAndRetry() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (99)");
+    try { synchronize(true); fail("Changed target"); } catch (IOException expected) { }
+    assertFalse(samplePair());
+    assertRows(targetUrl, 42, 99);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void roleChangeDiscardsApprovedCatchUp() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    source.coordinator.hostChanged(false);
+    try { synchronize(true); fail("Stale host"); } catch (IOException expected) { }
+    assertFalse(samplePair());
+    assertRows(targetUrl, 42);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void missingReplyAndHostChangeDiscardEarlierSamples() throws Exception {
+    NodeHealth peer = createDisagreement();
+    ClusterHealth health = source.state.getHealth();
+    when(health.getNodeHealth(target.member)).thenReturn(peer, null, peer);
+    for (int i = 0; i < 4; i++)
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(i * 3)));
+    source.coordinator.hostChanged(false);
+    for (int i = 4; i < 6; i++)
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(i * 3)));
+    assertEquals(0, targetConnections);
+    assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(18)));
+    assertTrue(peer.getLocalDatabaseActive());
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void reverseMismatchAndLostConfirmationCannotReleaseTheRoute() throws Exception {
+    NodeHealth peer = createDisagreement();
+    source.cluster.deactivate(targetDb, source.localState);
+    peer.setLocalDatabaseActive(true);
+    ClusterHealth health = source.state.getHealth();
+    when(health.getNodeHealth(target.member)).thenReturn(peer, peer, peer, peer, null);
+    for (int i = 0; i < 3; i++)
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(i * 3)));
+    verify(source.cluster).activate(targetDb, source.state);
+    verify(source.cluster).deactivate(targetDb, source.state);
+    assertFalse(peer.getLocalDatabaseActive());
+    assertFalse(source.cluster.getBalancer().contains(targetDb));
+    assertTrue(source.coordinator.blocksRemoteRoute("target"));
+    assertTrue(source.raw.readLock(null).tryLock());
+    source.raw.readLock(null).unlock();
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test public void legacyPairKeepsOriginalAutomaticActivationAndUnknownDoesNotDowngrade() throws Exception {
+    startPair();
+    when(source.state.execute(isA(net.sf.hajdbc.state.health.NodeHealthCommand.class), eq(target.member)))
+        .thenReturn(new NodeHealth());
+    source.coordinator.discover();
+    assertTrue(source.coordinator.usesLegacySync());
+    assertTrue(source.coordinator.allowAutomaticRestore("target"));
+    stateView = new MembershipSnapshot(source.member, 4, nodes.keySet());
+    assertFalse(source.coordinator.usesLegacySync());
+    assertFalse(source.coordinator.allowAutomaticRestore("target"));
+  }
+
+  @Test public void promotionBeforeLegacyHostLeavesRetainsPreWriteBaseline() throws Exception {
+    migratingPair = true;
+    startPair();
+    configureRoutes(false);
+    // 模拟旧协议双库相同，旧主让出角色时仍在原视图。
+    execute(targetUrl, "DROP TABLE OLD_DATA", "CREATE ALIAS RECOVERY_GATE FOR \"" + getClass().getName() + ".gate\"",
+        "CREATE TABLE BUSINESS_DATA(ID INT CHECK (RECOVERY_GATE() = 1))", "INSERT INTO BUSINESS_DATA VALUES(42)");
+    when(source.state.execute(isA(net.sf.hajdbc.state.health.NodeHealthCommand.class), eq(target.member)))
+        .thenReturn(new NodeHealth());
+    source.coordinator.discover();
+    assertTrue(source.coordinator.usesLegacySync());
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
+    assertEquals(0, restoreCalls.get());
+    stateView = new MembershipSnapshot(source.member, 4, nodes.keySet());
+    when(source.state.execute(isA(net.sf.hajdbc.state.health.NodeHealthCommand.class), eq(target.member)))
+        .thenReturn(null);
+    source.coordinator.discover();
+    assertFalse(source.coordinator.usesLegacySync());
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  private static void replay(DatabaseClusterImpl cluster, Node node, java.util.Set<String> ids) throws Exception {
+    when(node.state.getActiveDatabases()).thenReturn(ids);
+    java.lang.reflect.Method method = DatabaseClusterImpl.class.getDeclaredMethod("recoverDatabase", boolean.class);
+    method.setAccessible(true);
+    method.invoke(cluster, false);
+  }
+
   /** 只用于测试服务端约束检查暂停，源端初始化时保持关闭。 */
   public static int gate() throws InterruptedException {
     if (pause) { entered.countDown(); if (!proceed.await(20, TimeUnit.SECONDS)) throw new IllegalStateException("Test gate was not released"); }
@@ -297,14 +716,42 @@ public class H2RecoveryCoordinatorTest {
     final SemaphoreLockManager raw = new SemaphoreLockManager(false);
     H2RecoveryStore store; H2RecoveryParticipant participant; H2RecoveryCoordinator coordinator;
     Node(String id) { this.id = id; }
+    DatabaseClusterImpl restartRoutes() throws Exception {
+      DatabaseClusterConfiguration config = mock(DatabaseClusterConfiguration.class);
+      java.util.concurrent.ConcurrentMap<String, MockDatabase> dbs = new java.util.concurrent.ConcurrentHashMap<>();
+      for (String name : Arrays.asList("source", "target")) {
+        MockDatabase db = new MockDatabase(name);
+        db.setLocal(id.equals(name));
+        dbs.put(name, db);
+      }
+      when(config.getDatabaseMap()).thenReturn(dbs);
+      DatabaseMetaDataCacheFactory factory = mock(DatabaseMetaDataCacheFactory.class);
+      when(config.getDatabaseMetaDataCacheFactory()).thenReturn(factory);
+      when(factory.createCache(any())).thenReturn(mock(DatabaseMetaDataCache.class));
+      DatabaseClusterImpl routes = new DatabaseClusterImpl("cluster", config, null);
+      java.lang.reflect.Field field = DatabaseClusterImpl.class.getDeclaredField("balancer");
+      field.setAccessible(true);
+      field.set(routes, new SimpleBalancerFactory().createBalancer(new java.util.TreeSet<>()));
+      field = DatabaseClusterImpl.class.getDeclaredField("stateManager");
+      field.setAccessible(true);
+      field.set(routes, state);
+      when(state.recover()).thenReturn(java.util.Collections.emptyMap());
+      when(cluster.activate(any(), any(StateManager.class))).thenAnswer(call -> {
+        Database db = (Database) call.getArguments()[0];
+        return routes.activate(dbs.get(db.getId()), localState);
+      });
+      start();
+      return routes;
+    }
     void start() throws Exception {
       when(cluster.getDatabase("source")).thenAnswer(invocation -> sourceDb);
       when(cluster.getDatabase("target")).thenAnswer(invocation -> targetDb);
       when(cluster.getDecoder()).thenAnswer(invocation -> decoder);
       when(cluster.getDistributedManager()).thenReturn(state);
       when(state.getExtContext(H2RecoveryCoordinator.class.getName())).thenAnswer(invocation -> coordinator);
-      Path directory = temporary.getRoot().toPath().resolve(id);
-      H2RecoveryStore.initialize(directory, "cluster", id, identities, java.util.Collections.singleton("source"));
+      Path directory = (pairDirectory == null ? temporary.getRoot().toPath() : pairDirectory).resolve(id);
+      if (!Files.exists(directory)) H2RecoveryStore.initialize(directory, "cluster", id, identities,
+          migratingPair ? identities.keySet() : java.util.Collections.singleton("source"));
       store = new H2RecoveryStore(directory, "cluster", id, identities);
       CommandDispatcher dispatcher = mock(CommandDispatcher.class), lockDispatcher = mock(CommandDispatcher.class);
       when(dispatcher.getLocal()).thenReturn(member); when(lockDispatcher.getLocal()).thenReturn(lockMember);

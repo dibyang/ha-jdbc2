@@ -27,6 +27,27 @@ import static org.mockito.Mockito.when;
 public class DatabaseClusterImplTest
 {
 	@Test
+	public void exclusiveRestoreDefersInactiveProbeUntilRestoreExits()
+	{
+		DatabaseClusterImpl<Void, MockDatabase> cluster = org.mockito.Mockito.spy(
+				new DatabaseClusterImpl<Void, MockDatabase>("cluster",
+						configuration(new ConcurrentHashMap<String, MockDatabase>()), null));
+		MockDatabase local = new MockDatabase("local");
+		org.mockito.Mockito.doReturn(true).when(cluster).isActive();
+		org.mockito.Mockito.doReturn(local).when(cluster).getLocalDatabase();
+		org.mockito.Mockito.doReturn(mock(net.sf.hajdbc.state.health.ClusterHealth.class)).when(cluster).getClusterHealth();
+		net.sf.hajdbc.state.health.NodeStateListener listener = mock(net.sf.hajdbc.state.health.NodeStateListener.class);
+		cluster.addListener(listener);
+		Runnable task = cluster.new AutoActivationTask();
+		local.setSyncing(true);
+		task.run();
+		org.mockito.Mockito.verify(listener, org.mockito.Mockito.never()).notActiveDatabase(local);
+		local.setSyncing(false);
+		task.run();
+		org.mockito.Mockito.verify(listener).notActiveDatabase(local);
+	}
+
+	@Test
 	@SuppressWarnings("unchecked")
 	public void autoActivationLogsTargetAndRethrowsOriginalRuntimeFailure() throws Exception
 	{

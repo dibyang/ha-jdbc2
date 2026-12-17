@@ -31,6 +31,7 @@ public final class H2RestoreJournal implements AutoCloseable {
   private String digest = "";
   private State state = State.FAILED;
   private String stage = "NONE";
+  private String failedImport;
   private String pinnedBackup = "";
   private String session;
   private long sessionSequence;
@@ -99,6 +100,7 @@ public final class H2RestoreJournal implements AutoCloseable {
       throw new IOException("Restore is running or generation is stale");
     // 在落盘前分配凭据；内存分配失败不能留下无执行者的已接受任务。
     Ticket ticket = new Ticket(sequence, sessionId, generation + 1, id, sha256);
+    failedImport = null;
     persist(ticket.generation, ticket.sequence, id, sha256, State.APPLYING, "ACCEPTED");
     running = ticket;
     return ticket;
@@ -140,6 +142,20 @@ public final class H2RestoreJournal implements AutoCloseable {
   public synchronized State getState() { return state; }
   public synchronized boolean isRunning() { return running != null; }
   public synchronized String getStage() { return stage; }
+
+  /** 仅随本操作的 FAILED 记录一起持久化。进程中断或会话已撤销时不补采。 */
+  synchronized void recordFailedImport(Ticket ticket, byte[] fingerprint) throws IOException {
+    if (ticket == null || ticket != running || !"IMPORT".equals(stage) || state != State.APPLYING)
+      throw new IOException("No live H2 import");
+    checkSession(ticket.sequence, ticket.session);
+    failedImport = java.util.Base64.getEncoder().encodeToString(fingerprint);
+  }
+
+  synchronized String failedImport(H2ActivationIntent.Snapshot intent) {
+    return !broken && running == null && state == State.FAILED && "IMPORT".equals(stage)
+        && intent.decision == H2ActivationIntent.Decision.ABORT && operationEpoch == intent.epoch
+        && operation.equals(intent.operation) && digest.equals(intent.digest) ? failedImport : null;
+  }
   public synchronized String getPinnedBackup() { return pinnedBackup; }
 
   /** 首次清库前的备份跨失败重试保留；只有明确提交 READY 后才解除额外保护。 */
@@ -197,6 +213,9 @@ public final class H2RestoreJournal implements AutoCloseable {
       digest = p.getProperty("digest");
       state = State.valueOf(p.getProperty("state"));
       stage = p.getProperty("stage");
+      failedImport = p.getProperty("failedImport");
+      if (failedImport != null && java.util.Base64.getDecoder().decode(failedImport).length != 32)
+        throw new IOException("Invalid H2 import fingerprint");
       pinnedBackup = p.getProperty("pinnedBackup");
       if (pinnedBackup == null || pinnedBackup.length() > 8192 || pinnedBackup.indexOf('\0') >= 0
           || (generation == 0 && !pinnedBackup.isEmpty()) || (state == State.READY && !pinnedBackup.isEmpty()))
@@ -223,7 +242,9 @@ public final class H2RestoreJournal implements AutoCloseable {
     try {
       temporary = Files.createTempFile(file.getParent(), "h2-restore-", ".pending");
       try (FileChannel out = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-        write(out, properties(identity, value, epoch, id, sha256, next, nextStage, nextBackup));
+        Properties record = properties(identity, value, epoch, id, sha256, next, nextStage, nextBackup);
+        if (next == State.FAILED && failedImport != null) record.setProperty("failedImport", failedImport);
+        write(out, record);
       }
       Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
       H2RecoveryFiles.forceDirectory(file.getParent());

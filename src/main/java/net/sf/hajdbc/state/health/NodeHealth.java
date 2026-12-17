@@ -16,6 +16,10 @@ public class NodeHealth implements Serializable {
   private volatile boolean lastOnlyHost = false;
   // 旧成员未发送该可选字段时维持原候选语义；新恢复协议在混合版本上拒绝开始破坏性恢复。
   private Boolean recoveryEligible;
+  // 旧版本未发送此字段时为 null，不能据此判断目标已停用。
+  private Boolean localDatabaseActive;
+  public Boolean getLocalDatabaseActive() { return localDatabaseActive; }
+  public void setLocalDatabaseActive(boolean active) { localDatabaseActive = active; }
   public boolean reportsRecoveryEligibility() { return recoveryEligible != null; }
   public boolean isRecoveryEligible() { return !Boolean.FALSE.equals(recoveryEligible); }
   public void setRecoveryEligible(boolean eligible) { recoveryEligible = eligible; }

@@ -148,6 +148,11 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   public NodeHealth getNodeHealth() {
     NodeHealth health = new NodeHealth();
     health.setRecoveryEligible(recoveryEligible());
+    DatabaseCluster cluster = stateManager.getDatabaseCluster();
+    if (net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(cluster) != null) {
+      Database local = cluster.getLocalDatabase();
+      if (local != null) health.setLocalDatabaseActive(local.isActive() && cluster.getBalancer().contains(local));
+    }
     health.setState(state);
     health.setLastOnlyHost(arbiter.getLocalTokenStore().isOnlyHost());
     health.setLocal(arbiter.getLocalTokenStore().getToken());
@@ -214,6 +219,14 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
     if (!state.equals(this.state)) {
       NodeState old = this.state;
+      if (old == NodeState.host || state == NodeState.host) {
+        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
+            net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
+        if (recovery != null) {
+          if (old == NodeState.host && state == NodeState.ready && !recovery.isLocalEligible()) recovery.suspendHost();
+          else recovery.hostChanged(old == NodeState.backup && state == NodeState.host);
+        }
+      }
       this.state = state;
       changeState(old, this.state);
     }
@@ -491,6 +504,9 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
           : database != null && recovery.isEligible(database.getId());
       if (!eligible) { this.host = null; this.readyElect = false; setState(NodeState.ready); return; }
     }
+    // 同一主节点的重复通知不能再次摘除已同步的本地库。
+    boolean sameHost = recovery != null && host != null && host.equals(this.host)
+        && (state == NodeState.backup || state == NodeState.ready);
     this.host = host;
     if (host != null) {
       if (stateManager.getLocal().equals(host)) {
@@ -506,6 +522,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
           // StateManager 返回防御副本；必须经过实际激活入口，继续核对 H2 隔离资格。
           databaseCluster.activate(hostDb, stateManager.getLocalStateManager());
         }
+        if (sameHost) { readyElect = false; return; }
         if(databaseCluster.getBalancer().size()>1){
           Database localDatabase = databaseCluster.getLocalDatabase();
           if (localDatabase.isActive()) {

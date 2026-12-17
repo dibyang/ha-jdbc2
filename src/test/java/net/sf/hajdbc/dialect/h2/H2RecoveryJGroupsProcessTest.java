@@ -52,6 +52,8 @@ public class H2RecoveryJGroupsProcessTest {
     Node source = start("source"), target = start("target");
     awaitMembers(source); awaitMembers(target);
     assertEquals("OK", command(source, "DISCOVER")); assertEquals("OK", command(target, "DISCOVER"));
+    assertEquals("ERROR:IOException:H2 target is not empty", command(source, "SYNC"));
+    assertEquals("OK", command(target, "EMPTY_FIXTURE"));
     assertEquals("OK", command(source, "SYNC")); assertRows(42);
     assertTrue(command(source, "STATUS").contains("eligible=true"));
     assertTrue(command(target, "STATUS").contains("eligible=true"));
@@ -63,6 +65,16 @@ public class H2RecoveryJGroupsProcessTest {
     assertEquals("OK", command(restarted, "DISCOVER"));
     assertTrue(command(restarted, "STATUS").contains("eligible=false"));
     assertEquals("OK", command(source, "DISCOVER"));
+    // 在失败残留上插入独立数据，即使恢复日志、操作号和源库均未改变也必须拒绝清库。
+    try (Connection connection = DriverManager.getConnection(
+        H2RecoveryProcessHelper.url(temporary.getRoot().toPath(), "target", ports[5]), "sa", "");
+        java.sql.Statement statement = connection.createStatement()) {
+      statement.executeUpdate("INSERT INTO BUSINESS_DATA VALUES(99)");
+      assertEquals("ERROR:IOException:H2 target differs from the source", command(source, "SYNC"));
+      assertTrue(command(restarted, "ROWS").contains("99,"));
+      assertTrue(command(restarted, "STATUS").contains("eligible=false"));
+      assertEquals(1, statement.executeUpdate("DELETE FROM BUSINESS_DATA WHERE ID=99"));
+    }
     assertEquals("OK", command(source, "SYNC")); assertRows(42);
     assertTrue(command(restarted, "STATUS").contains("eligible=true"));
     assertEquals("OK", command(source, "STOP")); assertEquals("OK", command(restarted, "STOP"));
@@ -77,6 +89,7 @@ public class H2RecoveryJGroupsProcessTest {
     Node source = start("source"), target = start("target");
     awaitMembers(source); awaitMembers(target);
     assertEquals("OK", command(source, "DISCOVER")); assertEquals("OK", command(target, "DISCOVER"));
+    assertEquals("OK", command(target, "EMPTY_FIXTURE"));
     assertEquals("OK", command(source, "SYNC")); assertRows(42);
     stopNormally(source); stopNormally(target);
     // 仅在两个测试进程均退出后，使用正式持久 API 构造旧发起者遗留的 PENDING。

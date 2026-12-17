@@ -150,6 +150,19 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
       Path script = extractInput(input);
       DbRestore.Result result = new DbRestore(target.journal.getPinnedBackup()).restoreDetailed(cluster.getDatabase(command.target), cluster.getDecoder(),
           script.toFile(), true, new DbRestore.Progress() {
+            public void verifyTarget(java.sql.Connection connection) throws java.sql.SQLException {
+              byte[] baseline = command.targetBaseline();
+              if (baseline != null && (baseline.length == 0 ? H2RestoreDatabaseChecks.hasUserTables(connection)
+                  : !java.util.Arrays.equals(baseline, H2RouteCheck.fingerprint(connection))))
+                throw new java.sql.SQLException("H2 target changed before exclusive restore");
+            }
+            public void importFailed(java.sql.Connection connection) throws Exception {
+              byte[] residue = H2RouteCheck.fingerprint(connection);
+              synchronized (target) {
+                requireLive(operation, target, session);
+                target.journal.recordFailedImport(ticket, residue);
+              }
+            }
             public void before(DbRestore.Stage stage) throws IOException {
               synchronized (target) {
                 requireLive(operation, target, session);
@@ -269,7 +282,9 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
             target.journal.confirmCommitted(target.intent);
             target.journal.invalidateSession(proof.epoch, proof.operation);
           }
-          cluster.activate(cluster.getDatabase(database), state.getLocalStateManager());
+          // 启动时仅重建本地资格。历史决定不能证明远端在本次入群后仍同步。
+          if (session.operation != null || localDatabase.equals(database) || store.databases().size() != 2)
+            cluster.activate(cluster.getDatabase(database), state.getLocalStateManager());
         } else {
           if (session.operation != null && localDatabase.equals(database))
             target.journal.invalidateSession(proof.epoch, proof.operation);
@@ -373,7 +388,8 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
         locks.getLocalMember(), intent, target.journal.getGeneration(),
         target.journal.getOperationEpoch(), target.journal.isRunning(),
         state.getDispatcher().membershipSnapshot(), locks.membershipSnapshot(),
-        intent.epoch == 0 ? null : store.inputPath(command.target, intent.operation).toString(), store.isEligible(command.target));
+        intent.epoch == 0 ? null : store.inputPath(command.target, intent.operation).toString(), store.isEligible(command.target),
+        target.journal.getStage(), target.journal.failedImport(intent));
   }
 
   private static void requireScope(H2ActivationIntent.Snapshot local, H2ActivationIntent.Snapshot proof) throws IOException {

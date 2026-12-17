@@ -26,9 +26,15 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
   public final String digest;
   public final String path;
   public final H2ActivationIntent.Snapshot evidence;
+  private final byte[] targetBaseline;
 
   private H2RecoveryCommand(Action action, String target, String identity, Operation operation,
       String digest, String path, H2ActivationIntent.Snapshot evidence) {
+    this(action, target, identity, operation, digest, path, evidence, null);
+  }
+  private H2RecoveryCommand(Action action, String target, String identity, Operation operation,
+      String digest, String path, H2ActivationIntent.Snapshot evidence, byte[] baseline) {
+    this.targetBaseline = baseline == null ? null : baseline.clone();
     this.action = action; this.target = target; this.targetIdentity = identity; this.operation = operation;
     this.digest = digest; this.path = path; this.evidence = evidence;
     validate();
@@ -50,8 +56,12 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     return new H2RecoveryCommand(Action.BIND_INPUT, operation.target, operation.targetIdentity, operation, digest, null, null);
   }
   public static H2RecoveryCommand restore(Operation operation, String digest, String path) {
-    return new H2RecoveryCommand(Action.RESTORE, operation.target, operation.targetIdentity, operation, digest, path, null);
+    return restore(operation, digest, path, null);
   }
+  public static H2RecoveryCommand restore(Operation operation, String digest, String path, byte[] baseline) {
+    return new H2RecoveryCommand(Action.RESTORE, operation.target, operation.targetIdentity, operation, digest, path, null, baseline);
+  }
+  public byte[] targetBaseline() { return targetBaseline == null ? null : targetBaseline.clone(); }
   public static H2RecoveryCommand apply(String target, String identity, H2ActivationIntent.Snapshot evidence) {
     return new H2RecoveryCommand(Action.APPLY_DECISION, target, identity, null, evidence.digest, null, evidence);
   }
@@ -177,6 +187,8 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     public final boolean running;
     public final String inputPath;
     public final boolean eligible;
+    public final String restoreStage;
+    public final String failedImport;
 
     public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
         H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running) {
@@ -198,6 +210,21 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
         H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
         MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible) {
+      this(status, target, identity, localDatabase, localState, localLock, intent, generation, operationEpoch,
+          running, stateView, lockView, inputPath, eligible, null);
+    }
+    public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
+        H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
+        MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible, String restoreStage) {
+      this(status, target, identity, localDatabase, localState, localLock, intent, generation, operationEpoch,
+          running, stateView, lockView, inputPath, eligible, restoreStage, null);
+    }
+    public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
+        H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running,
+        MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible, String restoreStage,
+        String failedImport) {
+      this.failedImport = failedImport;
+      this.restoreStage = restoreStage;
       this.protocol = PROTOCOL_VERSION;
       this.status = status; this.target = target; this.targetIdentity = identity; this.localDatabase = localDatabase;
       this.localState = localState; this.localLock = localLock; this.intent = intent;

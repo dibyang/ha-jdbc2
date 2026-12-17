@@ -505,7 +505,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		if(Tracer.db_state.isTrace()){
 			logger.log(Level.WARN, new Exception("trace db_state"),"deactivate {0}", database.getId());
 		}
-		boolean removed = this.balancer.remove(database);
+		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = database.isLocal() || !this.balancer.contains(database)
+				? null : net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
+		boolean removed = recovery == null ? this.balancer.remove(database) : recovery.removeReplica(database.getId());
 		
 		if (removed)
 		{
@@ -856,7 +858,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 				D database = this.getDatabase(databaseId);
 				if (database != null)
 				{
-					if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
+					if (!allowsListedRoute(database)) { this.balancer.remove(database); database.setActive(false); continue; }
 					this.balancer.add(database);
 					database.setActive(true);
 				}
@@ -1105,7 +1107,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		for(String db : activeDatabases){
 			logger.log(Level.INFO,"sync active database: {0} from other node.", db);
 			D database = getDatabase(db);
-			if (!recoveryAllows(database)) { this.balancer.remove(database); database.setActive(false); continue; }
+			if (!allowsListedRoute(database)) { this.balancer.remove(database); database.setActive(false); continue; }
 			boolean add = this.balancer.add(database);
 			if(add){
 				logger.log(Level.INFO,"active database {0} is add.", db);
@@ -1116,12 +1118,22 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 
   final AtomicBoolean activating = new AtomicBoolean(false);
 
+		private boolean allowsListedRoute(D database) {
+			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
+			return recoveryAllows(database) && (recovery == null || recovery.allowsListedRoute(database.getId()));
+		}
+
 		private boolean recoveryAllows(D database) {
 			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-			return recovery == null || recovery.isEligible(database.getId()) || recovery.isApplying(database.getId());
+			return recovery == null || recovery.isApplying(database.getId())
+				|| (recovery.isEligible(database.getId()) && !recovery.blocksRemoteRoute(database.getId()));
 		}
 
 	boolean activate(D database, SynchronizationStrategy strategy) throws SQLException, InterruptedException {
+		return activate(database, strategy, false);
+	}
+
+	private boolean activate(D database, SynchronizationStrategy strategy, boolean automatic) throws SQLException, InterruptedException {
 
 		synchronized (database) {
 			if (!this.isAlive(database, Level.INFO) || !stateManager.isValid(database)) {
@@ -1150,7 +1162,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 			}
 				net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
 				if (recovery != null && !recovery.usesLegacySync() && strategy instanceof net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy)
-					return activateProtectedH2(database, strategy, recovery);
+					return activateProtectedH2(database, strategy, recovery, automatic);
 				if (!recoveryAllows(database)) throw new SQLException("Isolated H2 target requires protected dump-restore synchronization");
 				StopWatch stopWatch = StopWatch.createStarted();
 			Lock lock = this.lockManager.writeLock(null);
@@ -1198,7 +1210,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	}
 
 		private boolean activateProtectedH2(D database, SynchronizationStrategy strategy,
-			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery) throws SQLException, InterruptedException {
+			net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery, boolean automatic) throws SQLException, InterruptedException {
 			if (this.balancer.contains(database)) return false;
 			StopWatch watch = StopWatch.createStarted();
 			activating.set(true);
@@ -1213,7 +1225,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 						strategy.synchronize(context);
 						for (SynchronizationListener listener : this.synchronizationListeners) listener.afterSynchronization(event);
 					}
-				});
+				}, automatic);
 				logger.log(Level.INFO, Messages.DATABASE_SYNC_END.getMessage(this, database));
 				return this.balancer.contains(database) && database.isActive();
 			} catch (SQLException | InterruptedException failure) { throw failure; }
@@ -1293,7 +1305,8 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 			{
         if(isActive()) {
           D localDb = DatabaseClusterImpl.this.getLocalDatabase();
-          if (localDb != null && !localDb.isActive()) {
+          // H2 独占导入期间不能触发 Manager 的本库探测，90135 会被误判为坏库。
+          if (localDb != null && !localDb.isActive() && !localDb.isSyncing()) {
             for (NodeStateListener stateListener : DatabaseClusterImpl.this.nodeStateListeners) {
               stateListener.notActiveDatabase(localDb);
             }
@@ -1315,12 +1328,16 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 					if(h2&&activeDatabases.stream().noneMatch(Database::isLocal)){
 						return;
 					}
+					net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
+						net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(DatabaseClusterImpl.this);
 					for (D database: DatabaseClusterImpl.this.configuration.getDatabaseMap().values())
 					{
+						if (recovery != null && !database.isLocal() && !recovery.allowAutomaticRestore(database.getId())) continue;
 						if(!activeDatabases.contains(database)) {
 							targetDatabaseId = database.getId();
 							try {
-								if (DatabaseClusterImpl.this.activate(database, DatabaseClusterImpl.this.configuration.getSynchronizationStrategyMap().get(DatabaseClusterImpl.this.configuration.getDefaultSynchronizationStrategy()))) {
+								SynchronizationStrategy strategy = configuration.getSynchronizationStrategyMap().get(configuration.getDefaultSynchronizationStrategy());
+								if (recovery == null ? activate(database, strategy) : activate(database, strategy, true)) {
 									logger.log(Level.INFO, Messages.DATABASE_ACTIVATED.getMessage(), database, DatabaseClusterImpl.this);
 								}
 							} catch (SQLException e) {

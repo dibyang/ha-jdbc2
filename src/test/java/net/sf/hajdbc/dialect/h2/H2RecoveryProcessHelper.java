@@ -72,6 +72,17 @@ public final class H2RecoveryProcessHelper {
       Map<String, Object> contexts = new ConcurrentHashMap<>();
       when(cluster.getId()).thenReturn("recovery-process-test");
       when(cluster.getLocalDatabase()).thenReturn(mine);
+      net.sf.hajdbc.balancer.Balancer routes = mock(net.sf.hajdbc.balancer.Balancer.class);
+      when(cluster.getBalancer()).thenReturn(routes);
+      when(routes.contains(mine)).thenReturn(true);
+      // 此夹具没有启动选主线程。发起端模拟已选主，实际成员身份仍由双通道确认。
+      net.sf.hajdbc.state.health.ClusterHealth health = mock(net.sf.hajdbc.state.health.ClusterHealth.class);
+      when(state.getHealth()).thenReturn(health);
+      when(health.isHost()).thenReturn(true);
+      net.sf.hajdbc.state.health.NodeHealth peer = new net.sf.hajdbc.state.health.NodeHealth();
+      peer.setState(net.sf.hajdbc.state.distributed.NodeState.ready);
+      peer.setLocalDatabaseActive(false);
+      when(health.getNodeHealth(any(Member.class))).thenReturn(peer);
       when(cluster.getDatabase("source")).thenReturn(source); when(cluster.getDatabase("target")).thenReturn(target);
       when(cluster.getDecoder()).thenReturn(decoder); when(cluster.getDistributedManager()).thenReturn(state);
       when(source.decodePassword(decoder)).thenReturn(""); when(target.decodePassword(decoder)).thenReturn("");
@@ -118,6 +129,10 @@ public final class H2RecoveryProcessHelper {
           try {
             switch (request[1]) {
               case "DISCOVER": coordinator.discover(); result = "OK"; break;
+              case "EMPTY_FIXTURE":
+                if (ordinal != 1) throw new IllegalStateException();
+                sql(mine.getLocation(), "DROP TABLE OLD_DATA");
+                result = "OK"; break;
               case "STATUS":
                 result = "eligible=" + coordinator.isEligible("target") + ",state=" + dispatcher.membershipSnapshot().getMembers().size()
                     + ",lock=" + locks.membershipSnapshot().getMembers().size()
@@ -142,7 +157,10 @@ public final class H2RecoveryProcessHelper {
               case "STOP": write(local.resolve(request[0]), "OK"); return;
               default: throw new IllegalArgumentException("Unknown test command");
             }
-          } catch (Exception failure) { failure.printStackTrace(); result = "ERROR:" + failure.getClass().getSimpleName(); }
+          } catch (Exception failure) {
+            failure.printStackTrace();
+            result = "ERROR:" + failure.getClass().getSimpleName() + ":" + failure.getMessage();
+          }
           write(local.resolve(request[0]), result);
         }
       }
@@ -153,9 +171,11 @@ public final class H2RecoveryProcessHelper {
     }
   }
 
-  private static Database database(String id, String location) {
+  private static Database database(String id, String location) throws Exception {
     Database database = mock(Database.class); when(database.getId()).thenReturn(id); when(database.getIp()).thenReturn(id);
-    when(database.getLocation()).thenReturn(location); when(database.getUser()).thenReturn("sa"); return database;
+    when(database.getLocation()).thenReturn(location); when(database.getUser()).thenReturn("sa");
+    when(database.connect(any(), anyString())).thenAnswer(call -> DriverManager.getConnection(location, "sa", ""));
+    return database;
   }
   private static String hosts(String firstHost, String first, String secondHost, String second) {
     return firstHost + "[" + first + "]," + secondHost + "[" + second + "]";
@@ -166,5 +186,10 @@ public final class H2RecoveryProcessHelper {
   private static void sql(String location, String text) throws Exception {
     try (Connection connection = DriverManager.getConnection(location, "sa", ""); Statement statement = connection.createStatement()) { statement.execute(text); }
   }
-  private static void write(Path path, String value) throws Exception { Files.write(path, value.getBytes(StandardCharsets.UTF_8)); }
+  /** 父进程以文件出现判断响应就绪，只允许它读到完整结果。 */
+  private static void write(Path path, String value) throws Exception {
+    Path pending = path.resolveSibling(path.getFileName() + ".pending");
+    Files.write(pending, value.getBytes(StandardCharsets.UTF_8));
+    Files.move(pending, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+  }
 }

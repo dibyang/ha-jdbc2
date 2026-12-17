@@ -114,6 +114,23 @@ public class DistributedLockManager implements LockManager, LockCommandContext, 
 
 	public Member getLocalMember() { return dispatcher.getLocal(); }
 
+	/** 成员离开回调不能向离线节点取分布式锁。只在本地事务已收口时执行快照与摘库。 */
+	public boolean tryLocalSnapshot(Runnable task) {
+		Lock lock = this.lockManager.writeLock(null);
+		try {
+			if (!lock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS)) return false;
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			return false;
+		}
+		try {
+			task.run();
+			return true;
+		} finally {
+			lock.unlock();
+		}
+	}
+
 	/** 成员离开和旧释放消息都不得绕过持久未决状态。 */
 	public boolean requestRestoreRelease(RestoreLockDescriptor descriptor) {
 		RestoreBinding binding;

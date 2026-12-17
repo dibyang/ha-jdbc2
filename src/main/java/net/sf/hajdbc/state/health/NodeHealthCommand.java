@@ -20,17 +20,26 @@ package net.sf.hajdbc.state.health;
 import net.sf.hajdbc.Database;
 import net.sf.hajdbc.distributed.Command;
 import net.sf.hajdbc.state.distributed.StateCommandContext;
+import net.sf.hajdbc.state.distributed.NodeState;
 
 public class NodeHealthCommand<Z, D extends Database<Z>> implements Command<NodeHealth, StateCommandContext<Z, D>>
 {
 	private static final long serialVersionUID = 1L;
+	// 旧命令没有该字段，反序列化时为 false。不能用编译期常量代替实例字段。
+	private boolean understandsRecoveryEligibility = true;
 
 
 	@Override
 	public NodeHealth execute(StateCommandContext<Z, D> context) {
 		ClusterHealth health = context.getHealth();
 		if(health!=null){
-			return  health.getNodeHealth();
+			NodeHealth snapshot = health.getNodeHealth();
+			// 3.6.x 只排除 offline，否则会在锁通道收敛前持本地写锁等待远端。
+			if (!understandsRecoveryEligibility && snapshot != null && snapshot.getState() == NodeState.ready
+					&& !snapshot.isRecoveryEligible()) {
+				snapshot.setState(NodeState.offline);
+			}
+			return snapshot;
 		}
 		return null;
 	}
