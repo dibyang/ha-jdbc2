@@ -26,9 +26,19 @@ public class DeactivationCommand<Z, D extends Database<Z>> extends StateCommand<
 {
 	private static final long serialVersionUID = -601538840572935794L;
 
+	private final String primaryId;
+	private final long epoch;
+
 	public DeactivationCommand(DatabaseEvent event)
 	{
+		this(event, null, -1);
+	}
+
+	public DeactivationCommand(DatabaseEvent event, String primaryId, long epoch)
+	{
 		super(event);
+		this.primaryId = primaryId;
+		this.epoch = epoch;
 	}
 
 	/**
@@ -38,6 +48,8 @@ public class DeactivationCommand<Z, D extends Database<Z>> extends StateCommand<
 	@Override
 	protected boolean execute(DatabaseCluster<Z, D> cluster, StateManager stateManager, D database)
 	{
-		return cluster.deactivate(database, stateManager);
+		if (primaryId == null) return cluster.deactivate(database, stateManager);
+		return cluster instanceof net.sf.hajdbc.sql.DatabaseClusterImpl
+				&& ((net.sf.hajdbc.sql.DatabaseClusterImpl<Z, D>) cluster).deactivateH2Replica(database, primaryId, epoch);
 	}
 }

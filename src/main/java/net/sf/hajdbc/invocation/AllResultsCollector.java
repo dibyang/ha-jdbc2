@@ -66,6 +66,13 @@ public class AllResultsCollector implements InvokeOnManyInvocationStrategy.Resul
 	@Override
 	public <Z, D extends Database<Z>, T, R, E extends Exception> Map.Entry<SortedMap<D, R>, SortedMap<D, E>> collectResults(ProxyFactory<Z, D, T, E> factory, final Invoker<Z, D, T, R, E> invoker) throws E
 	{
+		return collectResults(factory, invoker, null);
+	}
+
+	/** 固定校验只允许访问已有对象，不得为新路由补建连接或回放设置。 */
+	public <Z, D extends Database<Z>, T, R, E extends Exception> Map.Entry<SortedMap<D, R>, SortedMap<D, E>> collectResults(
+			ProxyFactory<Z, D, T, E> factory, Invoker<Z, D, T, R, E> invoker, Map<D, T> existing) throws E
+	{
 		DatabaseCluster<Z, D> cluster = factory.getDatabaseCluster();
 		ExceptionFactory<E> exceptionFactory = factory.getExceptionFactory();
 		Set<D> databaseSet = cluster.getBalancer();
@@ -76,9 +83,9 @@ public class AllResultsCollector implements InvokeOnManyInvocationStrategy.Resul
 		
 		List<Invocation<Z, D, T, R, E>> invocationList = new ArrayList<Invocation<Z, D, T, R, E>>(size);
 		
-		for (D database: databaseSet)
+		for (D database: existing == null ? databaseSet : existing.keySet())
 		{
-			invocationList.add(new Invocation<Z, D, T, R, E>(invoker, database, factory.get(database)));
+			invocationList.add(new Invocation<Z, D, T, R, E>(invoker, database, existing == null ? factory.get(database) : existing.get(database)));
 		}
 
 		if (invocationList.isEmpty())
@@ -110,8 +117,8 @@ public class AllResultsCollector implements InvokeOnManyInvocationStrategy.Resul
 					if(Tracer.invoke.isTrace()) {
 						logger.log(Level.INFO, e);
 					}
-					// If this database was concurrently deactivated, just ignore the failure
-					if (databaseSet.contains(database))
+					// 固定对象调用必须保留原分支异常，不能因并发摘库而丢失失败证据。
+					if (existing != null || databaseSet.contains(database))
 					{
 						exceptionMap.put(database, exceptionFactory.createException(e.getCause()));
 					}

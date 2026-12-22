@@ -40,6 +40,29 @@ public abstract class AbstractStatementProxyFactory<Z, D extends Database<Z>, S 
 {
 	private final List<Invoker<Z, D, S, ?, SQLException>> batchInvokers = new LinkedList<Invoker<Z, D, S, ?, SQLException>>();
 	private final List<String> batch = new LinkedList<String>();
+	private boolean requiresOriginalStatement;
+
+	private static final java.util.Set<Class<?>> IMMUTABLE = new java.util.HashSet<>(java.util.Arrays.asList(
+			String.class, Integer.class, Long.class, Short.class, Byte.class, Boolean.class, Double.class,
+			Float.class, java.math.BigDecimal.class, java.math.BigInteger.class, java.util.UUID.class,
+			java.time.LocalDate.class, java.time.LocalTime.class, java.time.LocalDateTime.class,
+			java.time.OffsetDateTime.class, java.time.Instant.class, java.sql.JDBCType.class));
+
+	/** 首次物理绑定前冻结参数。未知对象仍可在原语句执行，但不得在新分支重绑。 */
+	void freezeParameters(Object[] parameters, boolean captured)
+	{
+		for (int i = captured ? 2 : 1; i < parameters.length; i++)
+		{
+			Object value = parameters[i];
+			if (value == null || IMMUTABLE.contains(value.getClass())) continue;
+			if (value instanceof byte[]) parameters[i] = ((byte[]) value).clone();
+			else if (value.getClass() == java.sql.Date.class || value.getClass() == java.sql.Time.class
+					|| value.getClass() == java.sql.Timestamp.class || value.getClass() == java.util.Date.class)
+				parameters[i] = ((java.util.Date) value).clone();
+			else if (value.getClass() == java.util.GregorianCalendar.class) parameters[i] = ((java.util.Calendar) value).clone();
+			else requiresOriginalStatement = true;
+		}
+	}
 	
 	protected AbstractStatementProxyFactory(Connection parent, ProxyFactory<Z, D, Connection, SQLException> parentFactory, Invoker<Z, D, Connection, S, SQLException> invoker, Map<D, S> map, TransactionContext<Z, D> context)
 	{
@@ -80,8 +103,17 @@ public abstract class AbstractStatementProxyFactory<Z, D extends Database<Z>, S 
 	public void clearBatchInvokers()
 	{
 		this.batchInvokers.clear();
+		this.requiresOriginalStatement = false;
 	}
 	
+	@Override
+	void replaySettings(D database, S object) throws SQLException
+	{
+		if (requiresOriginalStatement) throw new SQLException("H2 parameter requires original statement", "25000");
+		super.replaySettings(database, object);
+		for (Invoker<Z, D, S, ?, SQLException> invoker : this.batchInvokers) invoker.invoke(database, object);
+	}
+
 	@Override
 	public void replay(D database, S object) throws SQLException
 	{

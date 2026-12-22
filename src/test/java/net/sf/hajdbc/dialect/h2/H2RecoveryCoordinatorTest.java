@@ -161,6 +161,95 @@ public class H2RecoveryCoordinatorTest {
     assertRows(targetUrl, 42);
   }
 
+  @Test(timeout = 30000) public void supersededHostCannotPublishLatePromotion() throws Exception {
+    synchronize();
+    when(target.state.getLocal()).thenReturn(target.member);
+    when(target.cluster.getLocalDatabase()).thenReturn(targetDb);
+    when(target.cluster.getId()).thenReturn("cluster");
+    when(target.cluster.getDatabaseByIp(any())).thenReturn(sourceDb);
+    when(target.cluster.getBalancer()).thenReturn(mock(net.sf.hajdbc.balancer.Balancer.class));
+    CountDownLatch selected = new CountDownLatch(1), resume = new CountDownLatch(1);
+    net.sf.hajdbc.state.health.ClusterHealthImpl health =
+        new net.sf.hajdbc.state.health.ClusterHealthImpl(target.state) {
+          @Override public void setState(NodeState state) {
+            if (state == NodeState.host) {
+              selected.countDown();
+              try { assertTrue(resume.await(5, java.util.concurrent.TimeUnit.SECONDS)); }
+              catch (InterruptedException e) { throw new AssertionError(e); }
+            }
+            super.setState(state);
+          }
+        };
+    java.util.concurrent.FutureTask<Void> late = new java.util.concurrent.FutureTask<>(() -> {
+      health.host(target.member, 0);
+      return null;
+    });
+    Thread worker = new Thread(late, "test-h2-superseded");
+    try {
+      worker.start();
+      assertTrue(selected.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      health.host(source.member, 0);
+      resume.countDown();
+      late.get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertEquals(source.member, health.getHost());
+      assertEquals(NodeState.ready, health.getState());
+      verify(target.cluster, never()).changeState(any(), eq(NodeState.host));
+      verify(target.cluster, never()).activate(targetDb, target.state);
+    } finally {
+      resume.countDown();
+      worker.join(5000);
+      health.stop();
+    }
+  }
+
+  @Test(timeout = 30000) public void exclusionBeforeRolePublicationCancelsPromotion() throws Exception {
+    synchronize();
+    when(target.state.getLocal()).thenReturn(target.member);
+    when(target.cluster.getLocalDatabase()).thenReturn(targetDb);
+    when(target.cluster.getId()).thenReturn("cluster");
+    net.sf.hajdbc.state.health.ClusterHealthImpl health =
+        new net.sf.hajdbc.state.health.ClusterHealthImpl(target.state);
+    java.util.concurrent.FutureTask<Void> promotion = new java.util.concurrent.FutureTask<>(() -> {
+      health.host(target.member, 0);
+      return null;
+    });
+    Thread worker = new Thread(promotion, "test-h2-role-publication");
+    try {
+      synchronized (target.state) {
+        worker.start();
+        java.lang.management.ThreadMXBean threads = java.lang.management.ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+          java.lang.management.ThreadInfo info = threads.getThreadInfo(worker.getId());
+          if (info != null && info.getLockOwnerId() == Thread.currentThread().getId()
+              && info.getThreadState() == Thread.State.BLOCKED) break;
+          assertTrue(!promotion.isDone() && System.nanoTime() < deadline);
+          Thread.yield();
+        }
+        assertTrue(target.coordinator.excludeReplica("target", target.coordinator.replicaEpoch("target")));
+      }
+      promotion.get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertEquals(NodeState.ready, health.getState());
+      assertNull(health.getHost());
+      verify(target.cluster, never()).changeState(any(), eq(NodeState.host));
+    } finally {
+      worker.join(5000);
+      health.stop();
+    }
+  }
+
+  @Test(timeout = 30000) public void disputedReplicaNeedsNewRecoveryAndIgnoresLateRemoval() throws Exception {
+    synchronize();
+    long epoch = target.coordinator.replicaEpoch("target");
+    assertTrue(target.coordinator.excludeReplica("target", epoch));
+    assertFalse(target.coordinator.isLocalEligible());
+    assertTrue(source.coordinator.isLocalEligible());
+    synchronize();
+    assertTrue(target.coordinator.isLocalEligible());
+    assertFalse(target.coordinator.excludeReplica("target", epoch));
+    assertTrue(target.coordinator.isLocalEligible());
+  }
+
   @Test(timeout = 30000) public void unrelatedConfiguredOfflineNodeDoesNotBlockAutomaticRestore() throws Exception {
     assertEquals(3, source.store.databases().size()); assertEquals(2, nodes.size());
     synchronize(); assertEquals(1, restoreCalls.get()); assertTrue(target.coordinator.isEligible("target"));
@@ -566,6 +655,204 @@ public class H2RecoveryCoordinatorTest {
     assertRows(targetUrl, 42, 43);
   }
 
+  @Test public void peerReadInProgressDoesNotPreventRemovalBaseline() throws Exception {
+    NodeHealth peer = createDisagreement();
+    CountDownLatch reading = new CountDownLatch(1), release = new CountDownLatch(1);
+    ClusterHealth health = source.state.getHealth();
+    when(health.getNodeHealth(target.member)).thenAnswer(call -> {
+      reading.countDown();
+      assertTrue(release.await(10, TimeUnit.SECONDS));
+      return null;
+    }).thenReturn(peer);
+    java.util.concurrent.FutureTask<Boolean> sample = new java.util.concurrent.FutureTask<>(
+        () -> source.coordinator.allowAutomaticRestore("target", 0));
+    Thread worker = new Thread(sample, "peer-read-before-removal");
+    worker.start();
+    try {
+      assertTrue(reading.await(5, TimeUnit.SECONDS));
+      assertTrue(source.coordinator.removeReplica("target"));
+      execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    } finally {
+      release.countDown();
+      worker.join(5000);
+    }
+    assertFalse(worker.isAlive());
+    assertFalse(sample.get(1, TimeUnit.SECONDS));
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43);
+  }
+
+  @Test public void staleHealthyObservationCannotEraseConcurrentRemovalBaseline() throws Exception {
+    NodeHealth peer = createDisagreement();
+    peer.setLocalDatabaseActive(true);
+    CountDownLatch sampled = new CountDownLatch(1), published = new CountDownLatch(1);
+    NodeHealth delayed = org.mockito.Mockito.spy(peer);
+    org.mockito.Mockito.doAnswer(call -> {
+      sampled.countDown();
+      assertTrue(published.await(5, TimeUnit.SECONDS));
+      return true;
+    }).when(delayed).isRecoveryEligible();
+    when(source.state.getHealth().getNodeHealth(target.member)).thenReturn(delayed, peer);
+    java.util.concurrent.FutureTask<Boolean> check = new java.util.concurrent.FutureTask<>(
+        () -> source.coordinator.allowAutomaticRestore("target", 0));
+    Thread worker = new Thread(check, "delayed-healthy-observation");
+    net.sf.hajdbc.balancer.Balancer routes = source.cluster.getBalancer();
+    org.mockito.Mockito.doAnswer(call -> {
+      worker.start();
+      assertTrue(sampled.await(5, TimeUnit.SECONDS));
+      return source.cluster.deactivate(targetDb, source.localState);
+    }).when(routes).remove(targetDb);
+    try {
+      assertTrue(source.coordinator.removeReplica("target"));
+    } finally {
+      published.countDown();
+      worker.join(5000);
+    }
+    assertFalse(worker.isAlive());
+    assertFalse(check.get(1, TimeUnit.SECONDS));
+    peer.setLocalDatabaseActive(false);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43);
+  }
+
+  @Test public void rejectedRemovalDoesNotPublishOrBlockNewBaseline() throws Exception {
+    createDisagreement();
+    assertFalse(source.coordinator.removeReplica("target", java.util.Collections.emptySet()));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(source.coordinator.removeReplica("target"));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (44)");
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43, 44);
+  }
+
+  private void reopenPair() throws Exception {
+    for (Node node : nodes.values()) {
+      node.coordinator.stop();
+      node.store.close();
+    }
+    nodes.clear();
+    source = new Node("source");
+    target = new Node("target");
+    nodes.put(source.member, source);
+    nodes.put(target.member, target);
+    stateView = new MembershipSnapshot(source.member, 2, nodes.keySet());
+    lockView = new MembershipSnapshot(source.lockMember, 2, Arrays.asList(source.lockMember, target.lockMember));
+    source.start();
+    target.start();
+  }
+
+  /** 模拟备端独立重启，仅观察本地资格，不能把收到角色通知等同于通过仲裁。 */
+  @Test(timeout = 30000) public void disconnectedRestartDoesNotCopyDataAfterCommitSplit() throws Exception {
+    createDisagreement();
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
+    target.coordinator.stop();
+    target.store.close();
+    nodes.remove(target.member);
+    nodes.remove(source.member);
+    try {
+      target = new Node("target");
+      nodes.put(target.member, target);
+      stateView = new MembershipSnapshot(target.member, 2, nodes.keySet());
+      lockView = new MembershipSnapshot(target.lockMember, 2, java.util.Collections.singleton(target.lockMember));
+      target.start();
+      target.coordinator.discover();
+      System.out.println("OBS disconnectedRestart peerEligible=" + target.coordinator.isLocalEligible());
+      assertRows(sourceUrl, 42, 43);
+      assertRows(targetUrl, 42);
+      assertEquals(1, restoreCalls.get());
+    } finally {
+      nodes.put(source.member, source);
+    }
+  }
+
+  @Test(timeout = 30000) public void restartWithoutProofCannotReuseRemovalBaseline() throws Exception {
+    createDisagreement();
+    assertTrue(source.coordinator.removeReplica("target"));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(samplePair());
+    reopenPair();
+    source.coordinator.discover();
+    target.coordinator.discover();
+    NodeHealth peer = configureRoutes(false);
+    for (int i = 0; i < 8; i++) {
+      assertFalse(source.coordinator.allowAutomaticRestore("target", TimeUnit.SECONDS.toNanos(3 * i)));
+      assertFalse(source.cluster.getBalancer().contains(targetDb));
+      assertFalse(peer.getLocalDatabaseActive());
+    }
+    assertRows(sourceUrl, 42, 43);
+    assertRows(targetUrl, 42);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test(timeout = 30000) public void targetOnlyPrepareAfterLostReplyIsReconciledWithoutRestore() throws Exception {
+    createDisagreement();
+    String id = java.util.UUID.randomUUID().toString();
+    H2RecoveryCommand.Operation op = new H2RecoveryCommand.Operation("target", SHA, "source", 2L, id,
+        target.store.target("target").journal.getGeneration(), source.member, source.lockMember,
+        stateView, lockView, identities.keySet());
+    // 模拟仅 B 持久准备，A 未收到回复、未写本地 intent 即退出。
+    assertEquals(H2RecoveryCommand.Status.PREPARED, target.participant.handle(H2RecoveryCommand.prepare(op)).status);
+    assertEquals(H2ActivationIntent.Decision.COMMIT, source.store.target("target").intent.snapshot().decision);
+    assertEquals(H2ActivationIntent.Decision.PENDING, target.store.target("target").intent.snapshot().decision);
+    assertFalse(target.coordinator.isLocalEligible());
+    reopenPair();
+    assertFalse(target.coordinator.isLocalEligible());
+    target.coordinator.discover();
+    source.coordinator.discover();
+    source.coordinator.reconcile();
+    for (Node node : nodes.values()) {
+      H2ActivationIntent.Snapshot decision = node.store.target("target").intent.snapshot();
+      assertEquals(id, decision.operation);
+      assertEquals(H2ActivationIntent.Decision.ABORT, decision.decision);
+    }
+    assertFalse(target.coordinator.isLocalEligible());
+    assertEquals(1, restoreCalls.get());
+    assertRows(sourceUrl, 42);
+    assertRows(targetUrl, 42);
+  }
+
+  @Test public void lastDualWriteAfterPromotionIsPartOfRemovalBaseline() throws Exception {
+    createDisagreement();
+    source.coordinator.hostChanged(true);
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    execute(targetUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertTrue(source.coordinator.removeReplica("target"));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (44)");
+    assertTrue(samplePair());
+    synchronize(true);
+    assertRows(targetUrl, 42, 43, 44);
+  }
+
+  @Test public void viewChangeWhilePublishingDoesNotLoseSameHostBaseline() throws Exception {
+    removalAcrossViewChange(false);
+  }
+
+  @Test public void actualRoleChangeWhilePublishingCannotPreserveBaseline() throws Exception {
+    removalAcrossViewChange(true);
+  }
+
+  private void removalAcrossViewChange(boolean demoted) throws Exception {
+    createDisagreement();
+    net.sf.hajdbc.balancer.Balancer routes = source.cluster.getBalancer();
+    doAnswer(call -> {
+      stateView = new MembershipSnapshot(source.member, 2, nodes.keySet());
+      source.coordinator.reconcile();
+      if (demoted) source.coordinator.hostChanged(false);
+      return source.cluster.deactivate(targetDb, source.localState);
+    }).when(routes).remove(targetDb);
+    assertTrue(source.coordinator.removeReplica("target"));
+    execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (43)");
+    assertEquals(!demoted, samplePair());
+    if (!demoted) synchronize(true);
+    if (demoted) assertRows(targetUrl, 42);
+    else assertRows(targetUrl, 42, 43);
+  }
+
   @Test public void sameHostCanRecoverFormerReplicaDespiteUnorderedRows() throws Exception {
     createDisagreement();
     execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES (41)");
@@ -597,6 +884,83 @@ public class H2RecoveryCoordinatorTest {
     assertRows(targetUrl, 42);
     assertTrue(source.raw.writeLock(null).tryLock());
     source.raw.writeLock(null).unlock();
+  }
+
+  @Test(timeout = 30000) public void removalSnapshotExcludesNewReadLockButNotAnEarlierManualCommit() throws Exception {
+    createDisagreement();
+    CountDownLatch sampled = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    // Balancer.remove runs after fingerprinting and before publication, inside tryLocalSnapshot.
+    net.sf.hajdbc.balancer.Balancer routes = source.cluster.getBalancer();
+    doAnswer(call -> {
+      sampled.countDown();
+      assertTrue(release.await(10, TimeUnit.SECONDS));
+      return source.cluster.deactivate(targetDb, source.localState);
+    }).when(routes).remove(targetDb);
+    try (Connection transaction = DriverManager.getConnection(sourceUrl, "sa", "");
+         Statement sql = transaction.createStatement()) {
+      transaction.setAutoCommit(false);
+      java.util.concurrent.locks.Lock admission = source.locks.readLock(null);
+      admission.lock();
+      try { sql.executeUpdate("INSERT INTO BUSINESS_DATA VALUES (43)"); }
+      finally { admission.unlock(); }
+      executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+      java.util.concurrent.Future<Boolean> removal = executor.submit(() -> source.coordinator.removeReplica("target"));
+      try {
+        assertTrue(sampled.await(10, TimeUnit.SECONDS));
+        boolean acquired = admission.tryLock();
+        if (acquired) admission.unlock();
+        assertFalse("writer admission crossed snapshot", acquired);
+        assertRows(sourceUrl, 42);
+        transaction.commit();
+        assertRows(sourceUrl, 42, 43);
+        assertFalse(removal.isDone());
+      } finally { release.countDown(); }
+      assertTrue(removal.get(10, TimeUnit.SECONDS));
+      assertTrue(admission.tryLock());
+      admission.unlock();
+    }
+    assertRows(targetUrl, 42);
+    assertEquals(1, restoreCalls.get());
+  }
+
+  @Test(timeout = 30000) public void zeroPendingAtBothEndsDoesNotExcludeAnOverlappingWrite() throws Exception {
+    createDisagreement();
+    CountDownLatch sampled = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicInteger pending = new AtomicInteger();
+    AtomicInteger admissions = new AtomicInteger();
+    AtomicInteger observed = new AtomicInteger(-1);
+    doAnswer(call -> {
+      assertEquals(0, pending.get());
+      observed.set(admissions.get());
+      return DriverManager.getConnection(sourceUrl, "sa", "");
+    }).when(sourceDb).connect(any(), anyString());
+    net.sf.hajdbc.balancer.Balancer routes = source.cluster.getBalancer();
+    doAnswer(call -> {
+      sampled.countDown();
+      assertTrue(release.await(10, TimeUnit.SECONDS));
+      // The write completed before publication. Only the changed admission stamp reveals it.
+      assertEquals(0, pending.get());
+      assertEquals(0, observed.get());
+      assertEquals(1, admissions.get());
+      return source.cluster.deactivate(targetDb, source.localState);
+    }).when(routes).remove(targetDb);
+    executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    java.util.concurrent.Future<Boolean> removal = executor.submit(() -> source.coordinator.removeReplica("target"));
+    try {
+      assertTrue(sampled.await(10, TimeUnit.SECONDS));
+      // Model a known write outside LocalTransactionContext; these counters are test observations only.
+      admissions.incrementAndGet();
+      pending.incrementAndGet();
+      try { execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)"); }
+      finally { pending.decrementAndGet(); }
+      assertRows(sourceUrl, 42, 43);
+      assertFalse(removal.isDone());
+    } finally { release.countDown(); }
+    assertTrue(removal.get(10, TimeUnit.SECONDS));
+    assertRows(targetUrl, 42);
+    assertEquals(1, restoreCalls.get());
   }
 
   @Test public void targetChangeAfterSamplingBlocksRestoreAndRetry() throws Exception {
@@ -714,6 +1078,7 @@ public class H2RecoveryCoordinatorTest {
     final DistributedStateManager state = mock(DistributedStateManager.class);
     final StateManager localState = mock(StateManager.class);
     final SemaphoreLockManager raw = new SemaphoreLockManager(false);
+    DistributedLockManager locks;
     H2RecoveryStore store; H2RecoveryParticipant participant; H2RecoveryCoordinator coordinator;
     Node(String id) { this.id = id; }
     DatabaseClusterImpl restartRoutes() throws Exception {
@@ -761,7 +1126,7 @@ public class H2RecoveryCoordinatorTest {
       when(state.getLocalStateManager()).thenReturn(localState); when(cluster.getLockManager()).thenReturn(raw);
       CommandDispatcherFactory factory = mock(CommandDispatcherFactory.class);
       when(factory.createCommandDispatcher(anyString(), any(), any(), any())).thenReturn(lockDispatcher);
-      DistributedLockManager locks = new DistributedLockManager(cluster, factory);
+      locks = new DistributedLockManager(cluster, factory);
       participant = new H2RecoveryParticipant(store, state, locks, id); participant.restoreWriteFences();
       coordinator = new H2RecoveryCoordinator(store, participant, state, locks);
       when(state.executeAll(any())).thenAnswer(invocation -> {

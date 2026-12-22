@@ -44,6 +44,7 @@ public abstract class AbstractPreparedStatementInvocationHandler<Z, D extends Da
 	private static final Set<Method> databaseReadMethodSet = Methods.findMethods(PreparedStatement.class, "getMetaData", "getParameterMetaData");
 	private static final Method executeMethod = Methods.getMethod(PreparedStatement.class, "execute");
 	private static final Method executeUpdateMethod = Methods.getMethod(PreparedStatement.class, "executeUpdate");
+	private static final Method executeLargeUpdateMethod = Methods.getMethod(PreparedStatement.class, "executeLargeUpdate");
 	private static final Method executeQueryMethod = Methods.getMethod(PreparedStatement.class, "executeQuery");
 	private static final Method clearParametersMethod = Methods.getMethod(PreparedStatement.class, "clearParameters");
 	private static final Method addBatchMethod = Methods.getMethod(PreparedStatement.class, "addBatch");
@@ -87,9 +88,9 @@ public abstract class AbstractPreparedStatementInvocationHandler<Z, D extends Da
 			return InvocationStrategies.INVOKE_ON_EXISTING;
 		}
 		
-		if (method.equals(executeMethod) || method.equals(executeUpdateMethod))
+		if (method.equals(executeMethod) || method.equals(executeUpdateMethod) || method.equals(executeLargeUpdateMethod))
 		{
-			return this.getProxyFactory().getTransactionContext().start(new LockingInvocationStrategy(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, this.getProxyFactory().getLocks()), this.getProxyFactory().getParentProxy());
+			return writeStrategy(this.getProxyFactory().getLocks(), false);
 		}
 		
 		if (method.equals(executeQueryMethod))
@@ -122,7 +123,18 @@ public abstract class AbstractPreparedStatementInvocationHandler<Z, D extends Da
 	{
 		if (this.isSetParameterMethod(method) && (parameters.length > 1))
 		{
-			return this.getInvoker(method.getParameterTypes()[1], 1, statement, method, parameters);
+			Object original = parameters[1];
+			Class<?> type = method.getParameterTypes()[1];
+			Invoker<Z, D, S, R, SQLException> binding = this.getInvoker(type, 1, statement, method, parameters);
+			if (getProxyFactory() instanceof PreparedStatementProxyFactory && getProxyFactory().getParent() instanceof ConnectionProxyFactory
+					&& ((ConnectionProxyFactory<?, ?, ?>) getProxyFactory().getParent()).manual != null)
+			{
+				// SerialLocatorFactory 已替换 LOB，输入流由 InputSinkRegistry 独立保存。
+				boolean captured = original != parameters[1] || ((type == java.io.Reader.class || type == java.io.InputStream.class)
+						&& getProxyFactory().getInputSinkRegistry().get(type) != null);
+				getProxyFactory().freezeParameters(parameters, captured);
+			}
+			return binding;
 		}
 		
 		return super.getInvoker(statement, method, parameters);

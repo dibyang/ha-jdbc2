@@ -502,30 +502,124 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	@Override
 	public boolean deactivate(D database, StateManager manager)
 	{
+		return deactivate(database, manager, null);
+	}
+
+	boolean deactivate(D database, StateManager manager, Set<?> expected)
+	{
 		if(Tracer.db_state.isTrace()){
 			logger.log(Level.WARN, new Exception("trace db_state"),"deactivate {0}", database.getId());
 		}
 		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = database.isLocal() || !this.balancer.contains(database)
 				? null : net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-		boolean removed = recovery == null ? this.balancer.remove(database) : recovery.removeReplica(database.getId());
+		boolean removed = recovery != null ? recovery.removeReplica(database.getId(), expected)
+				: expected == null ? this.balancer.remove(database) : this.balancer.removeIfUnchanged(database, expected);
 		
 		if (removed)
 		{
 			database.setActive(false);
-
-			DatabaseEvent event = new DatabaseEvent(database);
-			manager.deactivated(event);
-			
-			for (DatabaseClusterListener listener: this.clusterListeners)
-			{
-				listener.deactivated(event);
-			}
-      if(database.isLocal() && (getClusterHealth() != null)){
-        getClusterHealth().setState(NodeState.offline);
-      }
+			notifyDeactivated(database, manager, database.isLocal());
 		}
-		
 		return removed;
+	}
+
+	/** 在提交读锁内收缩本机路由，释放读锁后才通知对端。success 为空表示没有分支确认提交。 */
+	java.util.function.BooleanSupplier reconcileH2Commit(Set<D> expected, D success)
+	{
+		DistributedManager<Z, D> members = getDistributedManager();
+		ClusterHealth health = getClusterHealth();
+		if (members == null || health == null || expected.size() != 2) return null;
+		Member elected = health.getHost();
+		D local = getLocalDatabase();
+		if (elected == null || local == null || !expected.contains(local)) return null;
+		D remote = expected.stream().filter(db -> !db.equals(local)).findFirst().get();
+		Member peer = members.getMember(remote.getIp());
+		boolean localHost = elected.equals(members.getLocal());
+		D primary = localHost ? local : remote;
+		D replica = localHost ? remote : local;
+		if (!localHost && !elected.equals(peer)) return null;
+		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
+		long epoch;
+		try { epoch = recovery == null || recovery.usesLegacySync() ? -1 : recovery.replicaEpoch(replica.getId()); }
+		catch (java.io.IOException e) { throw new IllegalStateException(e); }
+		// 其他事务先摘库，不代表对端已确认这次分歧。
+		if (!removeH2Replica(replica, expected, elected, localHost, epoch)) return null;
+		return () -> {
+			Throwable failure = cleanupStop(() -> notifyDeactivated(replica, localState(), false), null);
+			failure = cleanupStop(() -> {
+				if (peer == null || !Boolean.TRUE.equals(members.execute(
+						new net.sf.hajdbc.state.distributed.DeactivationCommand<Z, D>(
+								new DatabaseEvent(replica), primary.getId(), epoch), peer)))
+					throw new IllegalStateException("H2 replica removal not acknowledged: " + replica.getId());
+			}, failure);
+			if (failure instanceof RuntimeException) throw (RuntimeException) failure;
+			if (failure instanceof Error) throw (Error) failure;
+			return success != null && primary.equals(success) && elected.equals(health.getHost()) && localHost == health.isHost()
+					&& balancer.getDatabases().equals(java.util.Collections.singleton(primary));
+		};
+	}
+
+	private StateManager localState()
+	{
+		return stateManager instanceof DistributedStateManager
+				? ((DistributedStateManager<?, ?>) stateManager).getLocalStateManager() : stateManager;
+	}
+
+	/** 对端通知只作用于当前主库的备库，不回发摘库通知。 */
+	public boolean deactivateH2Replica(D replica, String primaryId, long epoch)
+	{
+		DistributedManager<Z, D> members = getDistributedManager();
+		ClusterHealth health = getClusterHealth();
+		if (members == null || health == null || primaryId.equals(replica.getId())) return false;
+		D primary = getDatabase(primaryId);
+		D local = getLocalDatabase();
+		Set<D> routes = balancer.getDatabases();
+		if (local == null || routes.size() != 2 || !routes.contains(primary) || !routes.contains(replica)) return false;
+		boolean localHost = primary.equals(local);
+		if (!localHost && !replica.equals(local)) return false;
+		Member elected = localHost ? members.getLocal() : members.getMember(primary.getIp());
+		if (elected == null || !removeH2Replica(replica, routes, elected, localHost, epoch)) return false;
+		notifyDeactivated(replica, localState(), false);
+		return true;
+	}
+
+	private boolean removeH2Replica(D replica, Set<D> expected, Member elected, boolean localHost, long epoch)
+	{
+		ClusterHealth health = getClusterHealth();
+		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
+		synchronized (getDistributedManager())
+		{
+			if (!elected.equals(health.getHost()) || localHost != health.isHost() || balancer.getDatabases() != expected) return false;
+			try
+			{
+				if (epoch < 0 && recovery != null && !recovery.usesLegacySync()) return false;
+				if (epoch >= 0 && (recovery == null || !recovery.excludeReplica(replica.getId(), epoch))) return false;
+			}
+			catch (java.io.IOException e) { throw new IllegalStateException(e); }
+			if (!balancer.removeIfUnchanged(replica, expected)) return false;
+			replica.setActive(false);
+			return true;
+		}
+	}
+
+	private void notifyDeactivated(D database, StateManager manager, boolean offline)
+	{
+		DatabaseEvent event = new DatabaseEvent(database);
+		// 本地摘库已经生效。通知失败不能让本机继续以 host 身份运行。
+		Throwable failure = cleanupStop(() -> manager.deactivated(event), null);
+		for (DatabaseClusterListener listener: this.clusterListeners)
+		{
+			failure = cleanupStop(() -> listener.deactivated(event), failure);
+		}
+		if (offline)
+		{
+			failure = cleanupStop(() -> {
+				ClusterHealth health = getClusterHealth();
+				if (health != null) health.setState(NodeState.offline);
+			}, failure);
+		}
+		if (failure instanceof RuntimeException) throw (RuntimeException) failure;
+		if (failure instanceof Error) throw (Error) failure;
 	}
 
 	/**

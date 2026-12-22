@@ -60,8 +60,14 @@ public class LocalTransactionContext<Z, D extends Database<Z>> implements Transa
 	public InvocationStrategy start(final InvocationStrategy strategy, final Connection connection) throws SQLException
 	{
 		if (this.transactionId != null) return strategy;
-		
-		if (connection.getAutoCommit())
+		return start(strategy, connection.getAutoCommit());
+	}
+
+	/** 语句策略已经读取过事务模式时沿用同一判断，避免重复选路。 */
+	InvocationStrategy start(final InvocationStrategy strategy, boolean autoCommit)
+	{
+		if (this.transactionId != null) return strategy;
+		if (autoCommit)
 		{
 			return new InvocationStrategy()
 			{

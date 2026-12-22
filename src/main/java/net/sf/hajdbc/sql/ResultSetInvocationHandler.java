@@ -106,6 +106,15 @@ public class ResultSetInvocationHandler<Z, D extends Database<Z>, S extends Stat
 		
 		if (transactionalWriteMethodSet.contains(method))
 		{
+			if (getProxyFactory().getParent() instanceof AbstractStatementProxyFactory)
+			{
+				AbstractStatementProxyFactory<?, ?, ?> statement = (AbstractStatementProxyFactory<?, ?, ?>) getProxyFactory().getParent();
+				if (statement.getParent() instanceof ConnectionProxyFactory)
+				{
+					H2WriteGuard<?, ?> tx = ((ConnectionProxyFactory<?, ?, ?>) statement.getParent()).manual;
+					if (tx != null) tx.check();
+				}
+			}
 			return this.getProxyFactory().getTransactionContext().start(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, this.getProxyFactory().getParentProxy().getConnection());
 		}
 		

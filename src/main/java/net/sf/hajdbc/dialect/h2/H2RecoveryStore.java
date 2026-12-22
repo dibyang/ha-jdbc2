@@ -172,6 +172,7 @@ public final class H2RecoveryStore implements AutoCloseable {
     try {
       Target target = target(database);
       H2ActivationIntent.Snapshot record = target.intent.snapshot();
+      if (record.epoch <= target.disputedEpoch) return false;
       if (record.decision == H2ActivationIntent.Decision.NONE) return target.initiallyActive;
       return record.finished && record.decision == H2ActivationIntent.Decision.COMMIT
           && (!localDatabase.equals(database) || target.journal.isReady());
@@ -249,6 +250,8 @@ public final class H2RecoveryStore implements AutoCloseable {
     public final H2ActivationIntent intent;
     public final H2RestoreJournal journal;
     private final boolean initiallyActive;
+    // 本进程已知的提交分歧。只接受后续恢复代次，不改历史记录或旧版磁盘格式。
+    volatile long disputedEpoch = -1;
     private Target(String identity, boolean baseline, H2ActivationIntent intent, H2RestoreJournal journal) {
       this.identity = identity; this.initiallyActive = baseline; this.intent = intent; this.journal = journal;
     }

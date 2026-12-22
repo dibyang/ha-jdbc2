@@ -70,6 +70,12 @@ public abstract class AbstractProxyFactory<Z, D extends Database<Z>, TE extends 
 		return this.map.remove(database);
 	}
 
+	/** 核对原物理对象时禁止触发 get 的补建和状态回放。 */
+	final T existing(D database)
+	{
+		return this.map.get(database);
+	}
+
 	/**
 	 * {@inheritDoc}
 	 */
@@ -140,6 +146,37 @@ public abstract class AbstractProxyFactory<Z, D extends Database<Z>, TE extends 
 	}
 	
 	protected abstract T create(D database) throws TE;
+
+	// 仅供 H2 首次手动写入使用。任何配置/参数恢复失败均不得发布半初始化的对象。
+	final T beforeFirstWrite(D database) throws TE, E
+	{
+		synchronized (this.map)
+		{
+			T object = this.map.get(database);
+			if (object != null) return object;
+			object = this.create(database);
+			try
+			{
+				replaySettings(database, object);
+				this.map.put(database, object);
+				return object;
+			}
+			catch (Exception | Error failure)
+			{
+				try { ((AutoCloseable) object).close(); }
+				catch (Exception | Error close) { if (failure != close) failure.addSuppressed(close); }
+				throw failure;
+			}
+		}
+	}
+
+	void replaySettings(D database, T object) throws E
+	{
+		synchronized (this.invokers)
+		{
+			for (Invoker<Z, D, T, ?, E> invoker : this.invokers) invoker.invoke(database, object);
+		}
+	}
 
 	@Override
 	public void record(Invoker<Z, D, T, ?, E> invoker)

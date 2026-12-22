@@ -45,12 +45,12 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 {
 	private static final Set<Method> driverReadMethodSet = Methods.findMethods(Statement.class, "getFetchDirection", "getFetchSize", "getGeneratedKeys", "getMaxFieldSize", "getMaxRows", "getQueryTimeout", "getResultSetConcurrency", "getResultSetHoldability", "getResultSetType", "getUpdateCount", "getWarnings", "isClosed", "isPoolable");
 	private static final Set<Method> driverWriteMethodSet = Methods.findMethods(Statement.class, "clearWarnings", "setCursorName", "setEscapeProcessing", "setFetchDirection", "setFetchSize", "setMaxFieldSize", "setMaxRows", "setPoolable", "setQueryTimeout");
-	private static final Set<Method> executeMethodSet = Methods.findMethods(Statement.class, "execute(Update)?");
+	private static final Set<Method> executeMethodSet = Methods.findMethods(Statement.class, "execute((Large)?Update)?");
 	
 	private static final Method getConnectionMethod = Methods.getMethod(Statement.class, "getConnection");
 	private static final Method executeQueryMethod = Methods.getMethod(Statement.class, "executeQuery", String.class);
 	private static final Method clearBatchMethod = Methods.getMethod(Statement.class, "clearBatch");
-	private static final Method executeBatchMethod = Methods.getMethod(Statement.class, "executeBatch");
+	private static final Set<Method> executeBatchMethods = Methods.findMethods(Statement.class, "execute(Large)?Batch");
 	private static final Method getMoreResultsMethod = Methods.getMethod(Statement.class, "getMoreResults", Integer.TYPE);
 	private static final Method getResultSetMethod = Methods.getMethod(Statement.class, "getResultSet");
 	private static final Method addBatchMethod = Methods.getMethod(Statement.class, "addBatch", String.class);
@@ -59,6 +59,42 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 	public AbstractStatementInvocationHandler(Class<S> statementClass, F proxyFactory)
 	{
 		super(statementClass, proxyFactory, getConnectionMethod);
+	}
+
+	private volatile boolean batchInvalid;
+
+	/** 已缓存的语句也必须遵守连接的失败状态，不能绕过重新准备语句的检查。 */
+	@Override
+	public Object invoke(Object proxy, Method method, Object[] args) throws Throwable
+	{
+		if (batchInvalid && !method.equals(closeMethod)) throw new SQLException("Invalid H2 batch statement", "07000");
+		H2WriteGuard<Z, D> tx = getProxyFactory().getParent() instanceof ConnectionProxyFactory
+				? ((ConnectionProxyFactory<Z, D, ?>) getProxyFactory().getParent()).manual : null;
+		try
+		{
+			if (tx != null && (method.getName().startsWith("execute") || method.getName().equals("addBatch"))) tx.check();
+			return super.invoke(proxy, method, args);
+		}
+		catch (Throwable error)
+		{
+			// 首批可能在读取自动提交模式时就失败，此时还没有登记事务。
+			if (tx != null && (executeBatchMethods.contains(method) || method.equals(clearBatchMethod)
+					|| "addBatch".equals(method.getName())))
+			{
+				getProxyFactory().clearBatch();
+				getProxyFactory().clearBatchInvokers();
+				for (S branch : H2ValidationStrategy.snapshot(getProxyFactory()).values())
+				{
+					try { branch.clearBatch(); }
+					catch (Throwable cleanup)
+					{
+						batchInvalid = true;
+						if (cleanup != error) error.addSuppressed(cleanup);
+					}
+				}
+			}
+			throw error;
+		}
 	}
 
 	@Override
@@ -89,7 +125,7 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 		{
 			List<Lock> locks = this.getProxyFactory().extractLocks((String) parameters[0]);
 			
-			return this.getProxyFactory().getTransactionContext().start(new LockingInvocationStrategy(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, locks), this.getProxyFactory().getParentProxy());
+			return writeStrategy(locks, false);
 		}
 		
 		if (method.equals(executeQueryMethod))
@@ -116,9 +152,9 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 			return selectForUpdate ? this.getProxyFactory().getTransactionContext().start(strategy, this.getProxyFactory().getParentProxy()) : strategy;
 		}
 		
-		if (method.equals(executeBatchMethod))
+		if (executeBatchMethods.contains(method))
 		{
-			return this.getProxyFactory().getTransactionContext().start(new LockingInvocationStrategy(InvocationStrategies.TRANSACTION_INVOKE_ON_ALL, this.getProxyFactory().getBatchLocks()), this.getProxyFactory().getParentProxy());
+			return writeStrategy(this.getProxyFactory().getBatchLocks(), true);
 		}
 		
 		if (method.equals(getMoreResultsMethod))
@@ -142,6 +178,25 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 		return super.getInvocationStrategy(statement, method, parameters);
 	}
 
+	/** 只替换锁内的执行策略，保留原有表锁、事务入口与自动提交语义。 */
+	final InvocationStrategy writeStrategy(List<Lock> locks, boolean batch) throws SQLException
+	{
+		F factory = getProxyFactory();
+		InvocationStrategy strategy = InvocationStrategies.TRANSACTION_INVOKE_ON_ALL;
+		if (factory.getParent() instanceof ConnectionProxyFactory)
+		{
+			H2WriteGuard<Z, D> tx = ((ConnectionProxyFactory<Z, D, ?>) factory.getParent()).manual;
+			if (tx != null && !(factory instanceof CallableStatementProxyFactory))
+			{
+				boolean auto = factory.getParentProxy().getAutoCommit();
+				if (!auto) strategy = tx.write(factory, batch);
+				return ((LocalTransactionContext<Z, D>) factory.getTransactionContext())
+						.start(new LockingInvocationStrategy(strategy, locks), auto);
+			}
+		}
+		return factory.getTransactionContext().start(new LockingInvocationStrategy(strategy, locks), factory.getParentProxy());
+	}
+
 	@Override
 	protected <R> Invoker<Z, D, S, R, SQLException> getInvoker(S proxy, Method method, Object... parameters) throws SQLException
 	{
@@ -160,7 +215,7 @@ public abstract class AbstractStatementInvocationHandler<Z, D extends Database<Z
 		{
 			this.getProxyFactory().addBatchSQL((String) parameters[0]);
 		}
-		else if (method.equals(clearBatchMethod) || method.equals(executeBatchMethod))
+		else if (method.equals(clearBatchMethod) || executeBatchMethods.contains(method))
 		{
 			this.getProxyFactory().clearBatch();
 			this.logger.log(Level.TRACE, "Clearing recorded batch methods");

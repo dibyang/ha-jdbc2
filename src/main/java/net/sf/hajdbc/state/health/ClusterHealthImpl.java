@@ -60,7 +60,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   //private volatile boolean unattended = true;
   private final ExecutorService executorService;
 
-  private NodeState state = NodeState.offline;
+  private volatile NodeState state = NodeState.offline;
   private volatile long offsetTime = 0;
   //准备选主
   private volatile boolean readyElect = false;
@@ -219,16 +219,22 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
     if (!state.equals(this.state)) {
       NodeState old = this.state;
+      net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = null;
       if (old == NodeState.host || state == NodeState.host) {
-        net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
-            net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
+        recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
         if (recovery != null) {
+          if (state == NodeState.host && !stateManager.getLocal().equals(host)) return;
           if (old == NodeState.host && state == NodeState.ready && !recovery.isLocalEligible()) recovery.suspendHost();
           else recovery.hostChanged(old == NodeState.backup && state == NodeState.host);
         }
       }
-      this.state = state;
-      changeState(old, this.state);
+      synchronized (stateManager) {
+        // 基线采集期间可能已有新的选主通知，不能用迟到的结果发布本机升主。
+        if (state == NodeState.host && recovery != null
+            && (!stateManager.getLocal().equals(host) || !recovery.isLocalEligible())) return;
+        this.state = state;
+      }
+      changeState(old, state);
     }
   }
 
@@ -336,6 +342,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
           hostCommand.setHost(host.getKey());
           hostCommand.setToken(host.getValue().getLocal());
           this.host(host.getKey(), host.getValue().getLocal());
+          if (!host.getKey().equals(this.host)) return;
           stateManager.executeAll(hostCommand, stateManager.getLocal());
         }else{
           logger.warn("can not elect host node. try start from another node.");
@@ -497,22 +504,26 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   public void host(Member host, long token) {
     net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery =
         net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(stateManager.getDatabaseCluster());
-    if (recovery != null && host != null) {
-      Database<?> database = stateManager.getLocal().equals(host) ? null
-          : stateManager.getDatabaseCluster().getDatabaseByIp(getIp(host));
-      boolean eligible = stateManager.getLocal().equals(host) ? recovery.isLocalEligible()
-          : database != null && recovery.isEligible(database.getId());
-      if (!eligible) { this.host = null; this.readyElect = false; setState(NodeState.ready); return; }
+    boolean local = host != null && stateManager.getLocal().equals(host);
+    Database<?> database = recovery != null && host != null && !local
+        ? stateManager.getDatabaseCluster().getDatabaseByIp(getIp(host)) : null;
+    boolean sameHost;
+    boolean eligible;
+    // 与 removeH2Replica 同锁。先发布的隔离否决升主，先发布的新主使旧主的摘库请求失效。
+    // 基线采集、激活及角色回调留在锁外。
+    synchronized (stateManager) {
+      eligible = recovery == null || host == null || (local ? recovery.isLocalEligible()
+          : database != null && recovery.isEligible(database.getId()));
+      sameHost = recovery != null && host != null && host.equals(this.host)
+          && (state == NodeState.backup || state == NodeState.ready);
+      this.host = eligible ? host : null;
     }
-    // 同一主节点的重复通知不能再次摘除已同步的本地库。
-    boolean sameHost = recovery != null && host != null && host.equals(this.host)
-        && (state == NodeState.backup || state == NodeState.ready);
-    this.host = host;
+    if (!eligible) { this.readyElect = false; setState(NodeState.ready); return; }
     if (host != null) {
-      if (stateManager.getLocal().equals(host)) {
+      if (local) {
         if (!state.equals(NodeState.host)) {
           setState(NodeState.host);
-          activeHostDb();
+          if (isHost() && host.equals(this.host)) activeHostDb();
         }
       } else {
         DatabaseCluster databaseCluster = stateManager.getDatabaseCluster();
@@ -744,7 +755,9 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     if (!recoveryEligible()) {
       // 备库同步暂时撤销本机资格，不代表已确认的远端主机丢失。
       // 否则 COMMIT 后误重选会再次撤销本地激活；远端离开仍由 removed 清除。
-      if (host != null && host.equals(stateManager.getLocal())) host = null;
+      synchronized (stateManager) {
+        if (host != null && host.equals(stateManager.getLocal())) host = null;
+      }
       if (!NodeState.ready.equals(state)) setState(NodeState.ready);
       return;
     }

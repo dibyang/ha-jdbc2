@@ -120,10 +120,20 @@ public abstract class AbstractSetBalancer<Z, D extends Database<Z>> extends Abst
 		return this.databaseSet;
 	}
 	
-	/**
-	 * {@inheritDoc}
-	 * @see java.util.Set#remove(java.lang.Object)
-	 */
+	@Override
+	public boolean removeIfUnchanged(D database, Set<?> expected)
+	{
+		this.lock.lock();
+		try
+		{
+			return this.getDatabases() == expected && expected.size() > 1 && this.remove(database);
+		}
+		finally
+		{
+			this.lock.unlock();
+		}
+	}
+
 	@SuppressWarnings("unchecked")
 	@Override
 	public boolean remove(Object database)

@@ -33,9 +33,13 @@ import net.sf.hajdbc.util.reflect.Proxies;
  */
 public class ConnectionProxyFactory<Z, D extends Database<Z>, P> extends AbstractSQLProxyFactory<Z, D, P, Connection>
 {
+	final H2WriteGuard<Z, D> manual;
+
 	public ConnectionProxyFactory(P parentProxy, ProxyFactory<Z, D, P, SQLException> parent, Invoker<Z, D, P, Connection, SQLException> invoker, Map<D, Connection> map, TransactionContext<Z, D> context)
 	{
 		super(parentProxy, parent, invoker, map, context);
+		this.manual = context instanceof LocalTransactionContext && H2ValidationStrategy.ordinaryH2(this)
+				? new H2WriteGuard<>(this) : null;
 	}
 
 	@Override
@@ -73,6 +77,9 @@ public class ConnectionProxyFactory<Z, D extends Database<Z>, P> extends Abstrac
 			this.logger.log(Level.WARN, e);
 		}
 
-		Resources.close(connection);
+		finally
+		{
+			Resources.close(connection);
+		}
 	}
 }

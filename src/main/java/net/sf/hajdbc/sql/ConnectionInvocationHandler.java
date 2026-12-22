@@ -53,6 +53,7 @@ public class ConnectionInvocationHandler<Z, D extends Database<Z>, P> extends Ch
 
 	private static final Method setAutoCommitMethod = Methods.getMethod(Connection.class, "setAutoCommit", Boolean.TYPE);
 	private static final Method commitMethod = Methods.getMethod(Connection.class, "commit");
+	private static final Method isClosedMethod = Methods.getMethod(Connection.class, "isClosed");
 	private static final Method rollbackMethod = Methods.getMethod(Connection.class, "rollback");
 	private static final Method getMetaDataMethod = Methods.getMethod(Connection.class, "getMetaData");
 	private static final Method releaseSavepointMethod = Methods.getMethod(Connection.class, "releaseSavepoint", Savepoint.class);
@@ -130,12 +131,30 @@ public class ConnectionInvocationHandler<Z, D extends Database<Z>, P> extends Ch
 		return super.getProxyFactoryFactory(connection, method, parameters);
 	}
 
-	/**
-	 * {@inheritDoc}
-	 */
+	@Override
+	public Object invoke(Object proxy, Method method, Object[] args) throws Throwable
+	{
+		H2WriteGuard<Z, D> tx = getProxyFactory().manual;
+		if (tx != null && tx.invalid() && method.equals(isClosedMethod)) return true;
+		return super.invoke(proxy, method, args);
+	}
+
 	@Override
 	protected InvocationStrategy getInvocationStrategy(Connection connection, Method method, Object... parameters) throws SQLException
 	{
+		H2WriteGuard<Z, D> tx = getProxyFactory().manual;
+		if (tx != null && tx.active() && !method.equals(closeMethod))
+		{
+			if (method.equals(rollbackMethod) || method.equals(commitMethod)
+					|| (method.equals(setAutoCommitMethod) && Boolean.TRUE.equals(parameters[0])))
+				return getProxyFactory().getTransactionContext().end(tx.new End(method.equals(rollbackMethod), false), phaseRegistry.get(method));
+			if (!driverReadMethodSet.contains(method) || tx.invalid()) tx.check();
+			if (method.equals(rollbackSavepointMethod)) return tx.new End(true, true);
+			// H2 在修改隔离级别前会隐式提交，不能绕开原参与者检查。
+			if ("setTransactionIsolation".equals(method.getName()))
+				throw new SQLException("End the current H2 write transaction before changing isolation", "25000");
+		}
+
 		if (driverReadMethodSet.contains(method))
 		{
 			return InvocationStrategies.INVOKE_ON_ANY;
@@ -146,11 +165,17 @@ public class ConnectionInvocationHandler<Z, D extends Database<Z>, P> extends Ch
 			return InvocationStrategies.INVOKE_ON_NEXT;
 		}
 		
+		if (method.equals(closeMethod) && H2ValidationStrategy.ordinaryH2(this.getProxyFactory()))
+			return H2ValidationStrategy.CLOSE;
 		if (driverWriterMethodSet.contains(method) || method.equals(closeMethod) || createStatementMethodSet.contains(method))
 		{
 			return InvocationStrategies.INVOKE_ON_EXISTING;
 		}
 		
+		if (H2ValidationStrategy.matches(this.getProxyFactory(), method, parameters))
+		{
+			return H2ValidationStrategy.PREPARE;
+		}
 		if (prepareStatementMethodSet.contains(method) || prepareCallMethodSet.contains(method) || createLocatorMethodSet.contains(method))
 		{
 			return InvocationStrategies.INVOKE_ON_ALL;
@@ -180,6 +205,23 @@ public class ConnectionInvocationHandler<Z, D extends Database<Z>, P> extends Ch
 	@Override
 	protected <R> Invoker<Z, D, Connection, R, SQLException> getInvoker(Connection connection, Method method, Object... parameters) throws SQLException
 	{
+		H2WriteGuard<Z, D> tx = getProxyFactory().manual;
+		if (method.equals(rollbackSavepointMethod) && tx != null && tx.active())
+		{
+			// 通用 get(database) 会补建缺失对象。新建保存点无法撤销此前的写入。
+			Object point = parameters[0];
+			Object handler = point != null && java.lang.reflect.Proxy.isProxyClass(point.getClass())
+					? java.lang.reflect.Proxy.getInvocationHandler(point) : null;
+			return (db, branch) -> {
+				if (!(handler instanceof SavepointInvocationHandler)) throw new SQLException("Unknown H2 savepoint", "3B001");
+				@SuppressWarnings("unchecked")
+				SavepointProxyFactory<Z, D> factory = ((SavepointInvocationHandler<Z, D>) handler).getProxyFactory();
+				Savepoint original = factory.getParent() == getProxyFactory() ? factory.existing(db) : null;
+				if (original == null) throw new SQLException("Missing original H2 savepoint", "3B001");
+				branch.rollback(original);
+				return null;
+			};
+		}
 		if (method.equals(releaseSavepointMethod) || method.equals(rollbackSavepointMethod))
 		{
 			return this.getInvoker(Savepoint.class, 0, connection, method, parameters);

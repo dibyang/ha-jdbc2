@@ -19,9 +19,11 @@ package net.sf.hajdbc.sql;
 
 import java.lang.reflect.Method;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.Set;
 
 import net.sf.hajdbc.Database;
+import net.sf.hajdbc.invocation.InvocationStrategy;
 import net.sf.hajdbc.util.reflect.Methods;
 
 /**
@@ -35,5 +37,21 @@ public class PreparedStatementInvocationHandler<Z, D extends Database<Z>> extend
 	public PreparedStatementInvocationHandler(PreparedStatementProxyFactory<Z, D> proxyFactory)
 	{
 		super(PreparedStatement.class, proxyFactory, setMethods);
+	}
+
+	/** 池会反复使用相同的校验语句，每次设置超时都必须检查全部分支。 */
+	@Override
+	protected InvocationStrategy getInvocationStrategy(PreparedStatement statement, Method method, Object... parameters) throws SQLException
+	{
+		if (this.getProxyFactory().h2Validation && method.getName().equals("setQueryTimeout"))
+		{
+			return H2ValidationStrategy.TIMEOUT;
+		}
+		if (this.getProxyFactory().h2Validation && method.getName().equals("close")) return H2ValidationStrategy.CLOSE;
+		if (this.getProxyFactory().h2Validation && method.getName().equals("executeQuery") && method.getParameterCount() == 0)
+		{
+			return H2ValidationStrategy.query(this.getProxyFactory());
+		}
+		return super.getInvocationStrategy(statement, method, parameters);
 	}
 }

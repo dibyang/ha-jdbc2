@@ -1,0 +1,27 @@
+// Run explicitly with -I src/test/repro/repro.gradle h2ValidationRepro
+allprojects {
+    afterEvaluate { p ->
+        if (p != rootProject) return
+        def baseline = file("${System.getProperty('user.home')}/.m2/repository/net/xdob/ha-jdbc2/ha-jdbc2/3.7.2/ha-jdbc2-3.7.2.jar")
+        def classes = file("$buildDir/repro-classes")
+        def compile = tasks.create('compileValidationRepro', JavaCompile) {
+            dependsOn testClasses
+            source p.file('src/test/repro/H2ValidationRepro.java')
+            classpath = sourceSets.test.runtimeClasspath
+            destinationDir = classes
+        }
+        def both = tasks.create('h2ValidationRepro')
+        ['Baseline', 'Current'].each { variant ->
+            both.dependsOn tasks.create("repro${variant}", JavaExec) {
+                dependsOn compile
+                def old = variant == 'Baseline'
+                if (old) {
+                    doFirst { if (!baseline.isFile()) throw new GradleException("Missing $baseline") }
+                }
+                classpath = files(classes) + (old ? files(baseline) + sourceSets.test.output + configurations.testRuntimeClasspath : sourceSets.test.runtimeClasspath)
+                main = 'org.junit.runner.JUnitCore'
+                args 'H2ValidationRepro'
+            }
+        }
+    }
+}

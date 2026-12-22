@@ -1,0 +1,52 @@
+// Explicit lab only. No dependency or classpath change for the product or normal tests.
+allprojects {
+    afterEvaluate { p ->
+        if (p != rootProject) return
+        def local = { String group, String artifact, String version ->
+            def jar = "${artifact}-${version}.jar"
+            def m2 = p.file("${System.getProperty('user.home')}/.m2/repository/${group.replace('.', '/')}/$artifact/$version/$jar")
+            if (m2.isFile()) return m2
+            return p.fileTree("${gradle.gradleUserHomeDir}/caches/modules-2/files-2.1/$group/$artifact/$version") {
+                include "*/$jar"
+            }.singleFile
+        }
+        def libs = p.files(local('org.apache.commons','commons-dbcp2','2.1.1'),
+                local('org.apache.commons','commons-pool2','2.4.2'),
+                local('commons-logging','commons-logging','1.2'),
+                local('net.xdob.h2db','h2db','2.3.3'))
+        def cp = libs + sourceSets.main.output + configurations.testRuntimeClasspath.filter { !it.name.startsWith('h2db-') }
+        def dest = p.file("$buildDir/dbcp-lab/classes")
+        def compileLab = tasks.create('compileDbcpLab', JavaCompile) {
+            dependsOn classes
+            source p.file('src/test/repro/H2DbcpLab.java')
+            if (p.hasProperty('negativeLab')) source p.file('src/test/repro/H2ManualNegativeLab.java')
+            if (p.hasProperty('commitLab')) source p.file('src/test/repro/H2CommitLab.java')
+            if (p.hasProperty('pendingWriteLab')) source p.file('src/test/repro/H2PendingWriteLab.java')
+            if (p.hasProperty('writeRaceLab')) source p.file('src/test/repro/H2WriteRaceLab.java')
+            if (p.hasProperty('writeEntryLab')) source p.file('src/test/repro/H2WriteEntryLab.java')
+            if (p.hasProperty('statementLab')) source p.file('src/test/repro/H2CachedStatementLab.java')
+            classpath = cp
+            destinationDir = dest
+            options.encoding = 'UTF-8'
+        }
+        tasks.create('h2DbcpLab', JavaExec) {
+            dependsOn compileLab
+            classpath = p.files(dest) + cp
+            main = p.hasProperty('statementLab') ? 'net.sf.hajdbc.sql.H2CachedStatementLab' : 'net.sf.hajdbc.sql.H2DbcpLab'
+            if (p.hasProperty('pendingWriteLab')) main = 'net.sf.hajdbc.sql.H2PendingWriteLab'
+            if (p.hasProperty('writeRaceLab')) main = 'net.sf.hajdbc.sql.H2WriteRaceLab'
+            if (p.hasProperty('writeEntryLab')) main = 'net.sf.hajdbc.sql.H2WriteEntryLab'
+            workingDir p.file("$buildDir/dbcp-lab")
+            if (p.hasProperty('negativeLab')) main = 'net.sf.hajdbc.sql.H2ManualNegativeLab'
+            if (p.hasProperty('commitLab')) {
+                main = 'net.sf.hajdbc.sql.H2CommitLab'
+                if (p.hasProperty('failureOnly')) args 'failureOnly'
+                if (p.hasProperty('nativePrepare')) args 'nativePrepare'
+                timeout = java.time.Duration.ofSeconds(360)
+            }
+            systemProperty 'h2.bindAddress', '127.0.0.1'
+            systemProperty 'lab.baseline', p.hasProperty('dbcpBaseline')
+            if (!p.hasProperty('commitLab')) timeout = java.time.Duration.ofSeconds(150)
+        }
+    }
+}

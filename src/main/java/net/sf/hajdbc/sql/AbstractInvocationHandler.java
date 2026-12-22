@@ -69,7 +69,7 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 	{
 		DatabaseCluster<Z, D> cluster = this.proxyFactory.getDatabaseCluster();
 
-		if (!cluster.isActive())
+		if (!cluster.isActive() && !H2ValidationStrategy.canCloseStopped(this.proxyFactory, method))
 		{
 			throw new SQLException(Messages.CLUSTER_NOT_ACTIVE.getMessage(cluster));
 		}
@@ -85,7 +85,20 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 
 		//this.logger.log(Level.INFO, "Invoking {0} using {1}", method, strategy);
 		StopWatch stopWatch = StopWatch.createStarted();
-		SortedMap<D, R> results = strategy.invoke(this.proxyFactory, invoker);
+		SortedMap<D, R> results;
+		try
+		{
+			results = strategy.invoke(this.proxyFactory, invoker);
+		}
+		catch (Exception | Error failure)
+		{
+			if (strategy == H2ValidationStrategy.CLOSE)
+			{
+				try { this.postInvoke(invoker, proxy, method, parameters); }
+				catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+			}
+			throw failure;
+		}
 
 		if(Tracer.invoke.isTrace()) {
 			List<String> ps = new ArrayList<>();
@@ -115,7 +128,8 @@ public class AbstractInvocationHandler<Z, D extends Database<Z>, T, E extends Ex
 	private boolean isAllInvoke(InvocationStrategy strategy) {
 		return //InvocationStrategies.INVOKE_ON_ALL.equals(strategy)
 				//||InvocationStrategies.TRANSACTION_INVOKE_ON_ALL.equals(strategy)
-				InvocationStrategies.END_TRANSACTION_INVOKE_ON_ALL.equals(strategy);
+				InvocationStrategies.END_TRANSACTION_INVOKE_ON_ALL.equals(strategy)
+				|| strategy instanceof H2WriteGuard.End;
 	}
 
 	/**

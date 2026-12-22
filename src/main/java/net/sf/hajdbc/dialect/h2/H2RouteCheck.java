@@ -56,6 +56,10 @@ final class H2RouteCheck {
     return samples == 3 && now - first >= TimeUnit.SECONDS.toNanos(5);
   }
 
+  static void baseline(String id, String status) {
+    LOG.log(Level.INFO, "H2 removal baseline for {0}: {1}", id, status);
+  }
+
   void reject(String id) {
     rejected = true;
     LOG.log(Level.WARN, "H2 data differs; keep database isolated without automatic overwrite: {0}", id);

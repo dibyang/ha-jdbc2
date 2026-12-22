@@ -67,4 +67,10 @@ public interface Balancer<Z, D extends Database<Z>> extends Set<D>
 	<T, R, E extends Exception> R invoke(Invoker<Z, D, T, R, E> invoker, D database, T object) throws E;
 
 	Set<D> getDatabases();
+
+	/** 仅在校验开始时的活动集合仍有效时摘库。外部实现未提供原子保护时拒绝操作。 */
+	default boolean removeIfUnchanged(D database, Set<?> expected)
+	{
+		return false;
+	}
 }
