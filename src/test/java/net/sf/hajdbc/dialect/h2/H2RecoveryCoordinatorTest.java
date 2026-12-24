@@ -34,6 +34,7 @@ import net.sf.hajdbc.state.distributed.DistributedStateManager;
 import net.sf.hajdbc.state.distributed.NodeState;
 import net.sf.hajdbc.state.health.ClusterHealth;
 import net.sf.hajdbc.state.health.NodeHealth;
+import net.sf.hajdbc.state.health.NodeHealthCommand;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand;
 import net.sf.hajdbc.state.sync.SyncMgr;
 import net.sf.hajdbc.sync.DumpRestoreSynchronizationStrategy;
@@ -516,6 +517,14 @@ public class H2RecoveryCoordinatorTest {
   }
 
   @Test public void restartedAbortedImportRetriesOnlyThroughNewProtectedRestore() throws Exception {
+    retryAbortedImport(true);
+  }
+
+  @Test public void missingHostReplyBeforeDropPreservesStandbyDataAndIsolation() throws Exception {
+    retryAbortedImport(false);
+  }
+
+  private void retryAbortedImport(boolean hostStillConfirmed) throws Exception {
     createDisagreement();
     source.coordinator.hostChanged(true);
     execute(sourceUrl, "INSERT INTO BUSINESS_DATA VALUES(43)");
@@ -549,15 +558,46 @@ public class H2RecoveryCoordinatorTest {
     serving.setState(NodeState.host);
     serving.setRecoveryEligible(true);
     serving.setLocalDatabaseActive(true);
-    when(standby.getNodeHealth(source.member)).thenReturn(serving);
+    assertFalse("A failed record is not a live startup session", target.coordinator.hasLocalRestoreSession());
+    assertFalse(new NodeHealthCommand().isOutOfBand());
+    AtomicInteger probes = new AtomicInteger();
+    when(target.state.execute(isA(NodeHealthCommand.class), eq(source.member))).thenAnswer(call -> {
+      NodeHealthCommand probe = (NodeHealthCommand) call.getArguments()[0];
+      assertTrue(probe.isOutOfBand());
+      assertFalse(((NodeHealthCommand) net.sf.hajdbc.util.Objects.deserialize(
+          net.sf.hajdbc.util.Objects.serialize(probe))).isOutOfBand());
+      if (probes.incrementAndGet() == 2) {
+        assertTrue(target.coordinator.hasLocalRestoreSession());
+        assertFalse(source.coordinator.hasLocalRestoreSession());
+        if (!hostStillConfirmed) return null;
+      }
+      return serving;
+    });
     assertEquals("DROP", target.store.target("target").journal.getStage());
     assertTrue(source.store.target("target").intent.snapshot().allApplied);
     assertRows(targetUrl, 42, 99);
     assertFalse(target.coordinator.isLocalEligible());
     assertTrue(source.coordinator.allowAutomaticRestore("target"));
-    synchronize(true);
-    assertRows(targetUrl, 42, 43);
-    assertTrue(target.coordinator.isLocalEligible());
+    if (hostStillConfirmed) synchronize(true);
+    else {
+      try { synchronize(true); fail("Missing host confirmation must prevent DROP"); }
+      catch (Exception expected) { }
+    }
+    assertEquals("Check at prepare and again before DROP", 2, probes.get());
+    assertFalse(target.coordinator.hasLocalRestoreSession());
+    assertRows(targetUrl, 42, hostStillConfirmed ? 43 : 99);
+    assertEquals(hostStillConfirmed, target.coordinator.isLocalEligible());
+    assertEquals(hostStillConfirmed, target.coordinator.restoredFrom(source.member, "source"));
+    assertFalse(target.coordinator.restoredFrom(target.member, "source"));
+    assertFalse(target.coordinator.restoredFrom(source.member, "other"));
+    if (hostStillConfirmed) {
+      MembershipSnapshot original = stateView;
+      stateView = new MembershipSnapshot(source.member, 2, nodes.keySet());
+      assertFalse(target.coordinator.restoredFrom(source.member, "source"));
+      stateView = original;
+      assertTrue(target.coordinator.excludeReplica("target", target.coordinator.replicaEpoch("target")));
+      assertFalse(target.coordinator.restoredFrom(source.member, "source"));
+    }
   }
 
   @Test public void abortedCatchUpCanRetryAfterDecisionSettles() throws Exception {

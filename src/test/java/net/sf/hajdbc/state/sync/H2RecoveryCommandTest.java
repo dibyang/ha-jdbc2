@@ -61,6 +61,30 @@ public class H2RecoveryCommandTest {
     }
   }
 
+  @Test public void onlyRestoreUsesAnIndependentFiniteUnicastTimeout() {
+    String key = H2RecoveryCommand.RESTORE_TIMEOUT_PROPERTY;
+    String previous = System.clearProperty(key);
+    try {
+      H2RecoveryCommand.Operation op = operation();
+      H2RecoveryCommand restore = H2RecoveryCommand.restore(op, SHA, temporary.getRoot().toPath().resolve("input.dump").toString());
+      assertEquals(300000L, restore.unicastTimeoutMillis(60000));
+      System.setProperty(key, "90000");
+      assertEquals(90000L, restore.unicastTimeoutMillis(60000));
+      for (H2RecoveryCommand other : Arrays.asList(H2RecoveryCommand.prepare(op), H2RecoveryCommand.bind(op, SHA),
+          H2RecoveryCommand.probe("target-db", SHA), H2RecoveryCommand.query("target-db", SHA))) {
+        assertEquals(12345L, other.unicastTimeoutMillis(12345));
+      }
+      assertEquals(12345L, new UploadedCommand().unicastTimeoutMillis(12345));
+      for (String value : Arrays.asList("", "0", "-1", "invalid", "9223372036854775808")) {
+        System.setProperty(key, value);
+        assertEquals(300000L, restore.unicastTimeoutMillis(60000));
+      }
+    } finally {
+      if (previous == null) System.clearProperty(key);
+      else System.setProperty(key, previous);
+    }
+  }
+
   @Test public void onlyReadOnlyEvidenceQueriesBypassSenderOrdering() {
     assertTrue(H2RecoveryCommand.probe("target-db", SHA).isOutOfBand());
     H2RecoveryCommand query = net.sf.hajdbc.util.Objects.deserialize(
@@ -115,6 +139,7 @@ public class H2RecoveryCommandTest {
           operation.membership(), SHA, operation.participants(), operation.databases);
       intent.commit(operation.epoch, operation.id, 4);
       H2RecoveryCommand decision = H2RecoveryCommand.apply("target-db", SHA, intent.snapshot());
+      assertEquals(12345L, decision.unicastTimeoutMillis(12345));
       H2RecoveryCommand copied = net.sf.hajdbc.util.Objects.deserialize(net.sf.hajdbc.util.Objects.serialize(decision));
       copied.validate();
       assertEquals(4, copied.evidence.restoredGeneration);

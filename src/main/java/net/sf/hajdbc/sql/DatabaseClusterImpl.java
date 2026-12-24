@@ -989,9 +989,18 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 			// 发现尚未完成和明确隔离都不能交出空路由；旧活动列表也不代表过滤后仍可服务。
 			// 状态通道和健康轮已运行，受保护的激活可在等待期间补齐路由，不需放宽隔离。
 			long deadline = deadline(STARTUP_ACTIVE_DATABASE_TIMEOUT_PROPERTY, DEFAULT_STARTUP_TIMEOUT_MILLIS);
+			boolean extended = false;
 			while (this.balancer.isEmpty()) {
 				if (isExpired(deadline)) {
-					throw new IllegalStateException("Timed out waiting for active database. all db: " + this.configuration.getDatabaseMap().values());
+					net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
+					if (extended || recovery == null || !recovery.hasLocalRestoreSession()) {
+						throw new IllegalStateException("Timed out waiting for active database. all db: " + this.configuration.getDatabaseMap().values());
+					}
+					// 仅为本机已接受的恢复追加一次等待。重试不续期，仍须等到实际路由可用。
+					long millis = net.sf.hajdbc.state.sync.H2RecoveryCommand.restoreTimeoutMillis();
+					deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+					extended = true;
+					logger.log(Level.INFO, "Local H2 recovery in progress; extending startup wait once by {0} ms", millis);
 				}
 				logger.log(Level.INFO, "No usable active database yet; waiting for discovery or automatic recovery");
 				Thread.sleep(startupRetryInterval());

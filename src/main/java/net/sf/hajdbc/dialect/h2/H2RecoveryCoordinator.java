@@ -281,6 +281,24 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
 
   public boolean isLocalEligible() { return isEligible(store.getLocalDatabase()); }
 
+  /** Only the current pair's committed restore can identify a previously unknown host. */
+  public boolean restoredFrom(Member host, String source) {
+    if (store.databases().size() != 2 || !isLocalEligible()) return false;
+    try {
+      H2ActivationIntent.Snapshot record = store.target(store.getLocalDatabase()).intent.snapshot();
+      return record.finished && record.decision == H2ActivationIntent.Decision.COMMIT
+          && record.ownerDatabase.equals(source) && record.owner.equals(MembershipSnapshot.memberId(host))
+          && record.participants.contains(MembershipSnapshot.memberId(state.getDispatcher().getLocal()))
+          && record.membership.equals(viewKey()) && isLocalEligible();
+    } catch (IOException | RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  public boolean hasLocalRestoreSession() {
+    return !stopped && store.hasLocalRestoreSession();
+  }
+
   /** 活动列表仅是提示，双机远端库须由主节点通知或本轮核验加入。 */
   public boolean allowsListedRoute(String id) {
     return store.databases().size() != 2 || store.getLocalDatabase().equals(id) || usesLegacySync()

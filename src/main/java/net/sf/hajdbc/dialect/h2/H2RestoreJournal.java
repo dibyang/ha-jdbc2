@@ -33,7 +33,7 @@ public final class H2RestoreJournal implements AutoCloseable {
   private String stage = "NONE";
   private String failedImport;
   private String pinnedBackup = "";
-  private String session;
+  private volatile String session;
   private long sessionSequence;
   private Ticket running;
   private boolean closed;
@@ -141,6 +141,9 @@ public final class H2RestoreJournal implements AutoCloseable {
   public synchronized long getOperationEpoch() { return operationEpoch; }
   public synchronized State getState() { return state; }
   public synchronized boolean isRunning() { return running != null; }
+
+  // 仅供启动等待判断，不从持久记录推断本进程仍有恢复会话。
+  boolean hasLiveSession() { return session != null; }
   public synchronized String getStage() { return stage; }
 
   /** 仅随本操作的 FAILED 记录一起持久化。进程中断或会话已撤销时不补采。 */

@@ -167,6 +167,10 @@ public final class H2RecoveryStore implements AutoCloseable {
     return true;
   }
 
+  synchronized boolean hasLocalRestoreSession() {
+    return !closed && targets.get(localDatabase).journal.hasLiveSession();
+  }
+
   public synchronized boolean isEligible(String database) {
     if (closed) return false;
     try {

@@ -563,6 +563,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     Database<?> database = recovery != null && host != null && !local
         ? stateManager.getDatabaseCluster().getDatabaseByIp(getIp(host)) : null;
     boolean sameHost;
+    boolean firstHost;
     boolean eligible;
     // 与 removeH2Replica 同锁。先发布的隔离否决升主，先发布的新主使旧主的摘库请求失效。
     // 激活及角色回调留在锁外。
@@ -571,6 +572,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
           : database != null && recovery.isEligible(database.getId()));
       sameHost = recovery != null && host != null && host.equals(this.host)
           && (state == NodeState.backup || state == NodeState.ready);
+      firstHost = this.host == null && database != null && (state == NodeState.backup || state == NodeState.ready);
       this.host = eligible ? host : null;
     }
     if (!eligible) { this.readyElect = false; setState(NodeState.ready); return; }
@@ -596,6 +598,12 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
         if(databaseCluster.getBalancer().size()>1){
           Database localDatabase = databaseCluster.getLocalDatabase();
           if (localDatabase.isActive()) {
+            // 启动恢复可能先于首次主机通知完成。仅保留本视图内从该主机恢复的活动备库。
+            if (firstHost && host.equals(this.host) && databaseCluster.getBalancer().contains(hostDb)
+                && databaseCluster.getBalancer().contains(localDatabase) && recovery.restoredFrom(host, database.getId())) {
+              readyElect = false;
+              return;
+            }
             databaseCluster.deactivate(localDatabase, stateManager);
           }
         }

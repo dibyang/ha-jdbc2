@@ -17,6 +17,7 @@ import net.sf.hajdbc.lock.distributed.RestoreLockDescriptor;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
 import net.sf.hajdbc.state.distributed.NodeState;
 import net.sf.hajdbc.state.health.ClusterHealth;
+import net.sf.hajdbc.state.health.NodeHealthCommand;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand.Operation;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand.Reply;
@@ -153,7 +154,7 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
   private boolean confirmMissingHost(Operation operation) {
     ClusterHealth health = state.getHealth();
     if (health == null || health.getHost() != null || store.isEligible(localDatabase)) return false;
-    net.sf.hajdbc.state.health.NodeHealth source = health.getNodeHealth(operation.ownerState);
+    net.sf.hajdbc.state.health.NodeHealth source = state.execute(NodeHealthCommand.<Z, D>recoveryProbe(), operation.ownerState);
     return source != null && source.getState() == NodeState.host && source.isRecoveryEligible()
         && Boolean.TRUE.equals(source.getLocalDatabaseActive());
   }

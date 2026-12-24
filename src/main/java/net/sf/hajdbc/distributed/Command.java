@@ -37,4 +37,7 @@ public interface Command<R, C> extends Serializable
 
 	/** 仅无副作用查询可绕过发送方顺序队列，供处理命令时核对持久证据，避免嵌套 RPC 自锁。 */
 	default boolean isOutOfBand() { return false; }
+
+	/** 单播等待时间（毫秒），默认沿用通道配置。 */
+	default long unicastTimeoutMillis(long channelTimeout) { return channelTimeout; }
 }

@@ -221,7 +221,7 @@ public class JGroupsCommandDispatcher<C> implements RequestHandler, CommandDispa
 
 		try
 		{
-			return this.dispatcher.sendMessage(message, new RequestOptions(ResponseMode.GET_ALL, this.timeout));
+			return this.dispatcher.sendMessage(message, new RequestOptions(ResponseMode.GET_ALL, command.unicastTimeoutMillis(this.timeout)));
 		}
 		catch (Exception e)
 		{

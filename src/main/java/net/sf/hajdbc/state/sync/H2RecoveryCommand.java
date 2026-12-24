@@ -16,6 +16,8 @@ import net.sf.hajdbc.state.distributed.StateCommandContext;
  */
 public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Reply> {
   private static final long serialVersionUID = 1L;
+  static final String RESTORE_TIMEOUT_PROPERTY = "ha-jdbc.h2.restore-timeout-millis";
+  private static final long DEFAULT_RESTORE_TIMEOUT_MILLIS = 300_000L;
   public static final int PROTOCOL_VERSION = 1;
   public enum Action { PROBE, PREPARE, BIND_INPUT, RESTORE, QUERY, APPLY_DECISION }
   public enum Status { SUPPORTED, PREPARED, INPUT_BOUND, RESTORED, DECIDED, BUSY, FAILED, UNSUPPORTED }
@@ -49,6 +51,24 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
 
   /** 决定应用中会再次查询各成员，查询不能排在正等待该查询的 APPLY 消息之后。 */
   @Override public boolean isOutOfBand() { return action == Action.PROBE || action == Action.QUERY; }
+
+  /** 只延长发送端等待物理恢复的时间，超时后仍走原有结果核对流程。 */
+  @Override public long unicastTimeoutMillis(long channelTimeout) {
+    return action == Action.RESTORE ? restoreTimeoutMillis() : channelTimeout;
+  }
+
+  public static long restoreTimeoutMillis() {
+    String value = System.getProperty(RESTORE_TIMEOUT_PROPERTY);
+    if (value != null) {
+      try {
+        long millis = Long.parseLong(value.trim());
+        if (millis > 0) return millis;
+      } catch (NumberFormatException ignored) {
+        // 无效设置沿用有限默认值，避免 JGroups 无限等待。
+      }
+    }
+    return DEFAULT_RESTORE_TIMEOUT_MILLIS;
+  }
   public static H2RecoveryCommand prepare(Operation operation) {
     return new H2RecoveryCommand(Action.PREPARE, operation.target, operation.targetIdentity, operation, null, null, null);
   }

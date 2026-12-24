@@ -28,6 +28,16 @@ public class NodeHealthCommand<Z, D extends Database<Z>> implements Command<Node
 	// 旧命令没有该字段，反序列化时为 false。不能用编译期常量代替实例字段。
 	private boolean understandsRecoveryEligibility = true;
 	private boolean coldConflict;
+	private transient boolean recoveryProbe;
+
+	/** 只读恢复复核不能排在等待 RESTORE 完成的普通消息之后。 */
+	public static <Z, D extends Database<Z>> NodeHealthCommand<Z, D> recoveryProbe() {
+		NodeHealthCommand<Z, D> command = new NodeHealthCommand<>();
+		command.recoveryProbe = true;
+		return command;
+	}
+
+	@Override public boolean isOutOfBand() { return recoveryProbe && !coldConflict; }
 
 	public NodeHealthCommand() {}
 
