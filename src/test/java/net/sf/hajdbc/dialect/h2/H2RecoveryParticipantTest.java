@@ -80,6 +80,11 @@ public class H2RecoveryParticipantTest {
     localState = mock(StateManager.class);
     when(state.getDatabaseCluster()).thenReturn(cluster); when(state.getDispatcher()).thenReturn(dispatcher);
     when(state.getLocalStateManager()).thenReturn(localState);
+    net.sf.hajdbc.state.health.ClusterHealth health = mock(net.sf.hajdbc.state.health.ClusterHealth.class);
+    when(state.getHealth()).thenReturn(health);
+    when(health.getHost()).thenReturn(source);
+    when(health.getState()).thenReturn(net.sf.hajdbc.state.distributed.NodeState.ready);
+    when(cluster.getBalancer()).thenReturn(mock(net.sf.hajdbc.balancer.Balancer.class));
     when(dispatcher.getLocal()).thenReturn(local); when(lockDispatcher.getLocal()).thenReturn(localLock);
     when(dispatcher.membershipSnapshot()).thenAnswer(invocation -> stateView);
     when(lockDispatcher.membershipSnapshot()).thenAnswer(invocation -> lockView);
@@ -124,7 +129,112 @@ public class H2RecoveryParticipantTest {
     }
   }
 
+  @Test(timeout = 30000) public void latePrepareAndDiscoveredAbortCannotEvictElectedHost() throws Exception {
+    when(state.getHealth().getHost()).thenReturn(local);
+    assertEquals(Status.FAILED, participant.handle(H2RecoveryCommand.prepare(operation())).status);
+    sourceIntent.prepare(1, "operation", operation().owner(), "source", operation().membership(), "",
+        operation().participants(), operation().databases);
+    sourceIntent.decide(1, "operation", H2ActivationIntent.Decision.ABORT);
+    try {
+      participant.installDiscovered("target", sourceIntent.snapshot());
+      fail("A rejected prepare must not be installed by reconciliation");
+    } catch (java.io.IOException expected) { }
+    assertEquals(0, store.target("target").intent.snapshot().epoch);
+    verify(cluster, never()).deactivate(database, localState);
+  }
+
+  @Test(timeout = 20000) public void hostChangeAfterPrepareCannotReachDrop() throws Exception {
+    H2RecoveryCommand restore = prepare(artifact("CREATE TABLE REPLACEMENT(ID INT);"));
+    when(state.getHealth().getHost()).thenReturn(local);
+    assertEquals(Status.FAILED, participant.handle(restore).status);
+    try (Connection connection = DriverManager.getConnection(url, "sa", "");
+         Statement statement = connection.createStatement();
+         java.sql.ResultSet result = statement.executeQuery("SELECT ID FROM OLD_DATA")) {
+      assertTrue(result.next());
+      assertEquals(9, result.getInt(1));
+    }
+  }
+
+  @Test(timeout = 30000) public void exclusiveCheckRejectsStatementBeforeItsFirstModifiedRow() throws Exception {
+    try (Connection sample = DriverManager.getConnection(url, "sa", "");
+         Statement setup = sample.createStatement();
+         Connection restore = DriverManager.getConnection(url, "sa", "");
+         Statement gate = restore.createStatement()) {
+      setup.execute("CREATE ALIAS PAUSE_WRITE FOR \"" + getClass().getName() + ".pauseImport\"");
+      byte[] before = H2RouteCheck.standbyMarker(sample, null);
+      executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+      java.util.concurrent.Future<Integer> writer = executor.submit(() -> {
+        try (Connection c = DriverManager.getConnection(url, "sa", ""); Statement st = c.createStatement()) {
+          return st.executeUpdate("INSERT INTO OLD_DATA VALUES(PAUSE_WRITE())");
+        }
+      });
+      assertTrue(entered.await(10, TimeUnit.SECONDS));
+      gate.execute("SET EXCLUSIVE 1");
+      try {
+        H2RouteCheck.standbyMarker(restore, before);
+        fail("Execution started before EXCLUSIVE with no pending row");
+      } catch (java.sql.SQLException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pending"));
+      } finally {
+        proceed.countDown();
+        gate.execute("SET EXCLUSIVE 0");
+      }
+      assertEquals(1, (int) writer.get(10, TimeUnit.SECONDS));
+    }
+  }
+
   private Operation operation() { return new Operation("target", SHA, "source", 1, "operation", 0, source, sourceLock, stateView, lockView); }
+  @Test(timeout = 30000) public void oldTcpWriteWaitingForExclusiveMustNeverReachRestoredTable() throws Exception {
+    try (Connection sample = DriverManager.getConnection(url, "sa", "");
+         Connection old = DriverManager.getConnection(url, "sa", "");
+         Statement write = old.createStatement()) {
+      byte[] marker = H2RouteCheck.standbyMarker(sample, null);
+      Path zip = artifact("CREATE TABLE OLD_DATA(ID INT); INSERT INTO OLD_DATA VALUES(1);");
+      H2RecoveryCommand restore = prepare(zip);
+      executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+      java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<Integer>> pending =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      // 第二次读取路径发生在取得独占之后、备份之前。
+      when(database.getLocation()).thenReturn(url).thenAnswer(call -> {
+        pending.set(executor.submit(() -> write.executeUpdate("INSERT INTO OLD_DATA VALUES(100)")));
+        try { pending.get().get(300, TimeUnit.MILLISECONDS); fail("Old write bypassed exclusive mode"); }
+        catch (java.util.concurrent.TimeoutException waiting) { }
+        return url;
+      }).thenReturn(url);
+      assertEquals(Status.RESTORED, participant.handle(H2RecoveryCommand.restore(
+          operation(), restore.digest, zip.toString(), marker)).status);
+      try { pending.get().get(5, TimeUnit.SECONDS); fail("Old write reached the restored table"); }
+      catch (java.util.concurrent.ExecutionException expected) {
+        assertTrue(expected.getCause() instanceof java.sql.SQLException);
+      }
+      try (Connection fresh = DriverManager.getConnection(url, "sa", "");
+           Statement check = fresh.createStatement();
+           java.sql.ResultSet rows = check.executeQuery("SELECT ID FROM OLD_DATA")) {
+        assertTrue(rows.next()); assertEquals(1, rows.getInt(1)); assertFalse(rows.next());
+      }
+    }
+  }
+
+  @Test(timeout = 30000) public void idlePreparedStatementCannotReconnectAndWriteAfterProtectedRestore() throws Exception {
+    try (Connection sample = DriverManager.getConnection(url, "sa", "");
+         Connection idle = DriverManager.getConnection(url + ";AUTO_RECONNECT=TRUE", "sa", "");
+         java.sql.PreparedStatement write = idle.prepareStatement("INSERT INTO OLD_DATA VALUES(?)")) {
+      write.setInt(1, 100);
+      byte[] marker = H2RouteCheck.standbyMarker(sample, null);
+      Path zip = artifact("CREATE TABLE OLD_DATA(ID INT); INSERT INTO OLD_DATA VALUES(1);");
+      H2RecoveryCommand restore = prepare(zip);
+      assertEquals(Status.RESTORED, participant.handle(H2RecoveryCommand.restore(
+          operation(), restore.digest, zip.toString(), marker)).status);
+      try { write.executeUpdate(); fail("Idle prepared statement reused after restore"); }
+      catch (java.sql.SQLException expected) { }
+      try (Connection fresh = DriverManager.getConnection(url, "sa", "");
+           Statement check = fresh.createStatement();
+           java.sql.ResultSet rows = check.executeQuery("SELECT ID FROM OLD_DATA")) {
+        assertTrue(rows.next()); assertEquals(1, rows.getInt(1)); assertFalse(rows.next());
+      }
+    }
+  }
+
   private Path artifact(String script) throws Exception {
     Path zip = store.inputPath("target", "operation");
     Path input = java.nio.file.Paths.get(zip.toString().substring(0, zip.toString().length() - 4));
@@ -421,23 +531,38 @@ public class H2RecoveryParticipantTest {
   }
 
   @Test(timeout = 20000) public void decisionOwnerPersistsCommitOnlyForTheExactRestoreReceiptBeforeApplying() throws Exception {
-    Path artifact = artifact("CREATE TABLE RECOVERED(ID INT);"); String digest = H2RecoveryParticipant.digest(artifact);
-    Operation operation = new Operation("target", SHA, "target", 1, "operation", 0, local, localLock, stateView, lockView,
-        new java.util.HashSet<>(Arrays.asList("source", "target")));
-    assertEquals(Status.PREPARED, participant.handle(H2RecoveryCommand.prepare(operation)).status);
-    assertEquals(Status.INPUT_BOUND, participant.handle(H2RecoveryCommand.bind(operation, digest)).status);
-    Reply restored = participant.handle(H2RecoveryCommand.restore(operation, digest, artifact.toString()));
+    // 发起端和备库必须有独立的日志与写锁，不能让备库伪装成发起端。
+    Path root = temporary.getRoot().toPath().resolve("owner");
+    Map<String, String> identities = new LinkedHashMap<>(); identities.put("source", SHA); identities.put("target", SHA);
+    H2RecoveryStore.initialize(root, "cluster", "source", identities, Collections.singleton("source"));
+    try (H2RecoveryStore ownerStore = new H2RecoveryStore(root, "cluster", "source", identities)) {
+      CommandDispatcherFactory factory = mock(CommandDispatcherFactory.class);
+      when(factory.createCommandDispatcher(anyString(), any(), any(), any())).thenReturn(lockDispatcher);
+      when(cluster.getLockManager()).thenReturn(new SemaphoreLockManager(false));
+      H2RecoveryParticipant owner = new H2RecoveryParticipant(ownerStore, state,
+          new DistributedLockManager(cluster, factory), "source");
+      verifyReceipt(owner);
+    }
+  }
+
+  private void verifyReceipt(H2RecoveryParticipant owner) throws Exception {
+    Operation operation = operation();
+    H2RecoveryCommand restore = prepare(artifact("CREATE TABLE RECOVERED(ID INT);"));
+    assertEquals(Status.PREPARED, owner.handle(H2RecoveryCommand.prepare(operation)).status);
+    assertEquals(Status.INPUT_BOUND, owner.handle(H2RecoveryCommand.bind(operation, restore.digest)).status);
+    Reply restored = participant.handle(restore);
     assertEquals(Status.RESTORED, restored.status);
     Reply wrong = new Reply(restored.status, restored.target, restored.targetIdentity, restored.localDatabase,
         restored.localState, restored.localLock, restored.intent, 2, restored.operationEpoch, false, stateView, lockView);
-    try { participant.decide(operation, wrong); fail("A different generation cannot commit"); }
+    try { owner.decide(operation, wrong); fail("A different generation cannot commit"); }
     catch (java.io.IOException expected) { }
     assertEquals(H2ActivationIntent.Decision.PENDING, store.target("target").intent.snapshot().decision);
-    H2ActivationIntent.Snapshot committed = participant.decide(operation, restored);
+    H2ActivationIntent.Snapshot committed = owner.decide(operation, restored);
     assertEquals(H2ActivationIntent.Decision.COMMIT, committed.decision); assertFalse(committed.finished);
     assertFalse(participant.isEligible("target")); assertFalse(rawLocks.readLock(null).tryLock());
     verify(cluster, never()).activate(any(), any());
-    assertEquals(H2ActivationIntent.Decision.COMMIT, participant.abort("target").decision);
+    assertEquals(H2ActivationIntent.Decision.COMMIT, owner.abort("target").decision);
+    sourceIntent.commit(1, operation.id, restored.generation);
     assertEquals(Status.DECIDED, participant.handle(H2RecoveryCommand.apply("target", SHA, committed)).status);
     assertTrue(participant.isEligible("target")); verify(cluster).activate(database, localState);
   }

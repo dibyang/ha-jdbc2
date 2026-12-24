@@ -86,6 +86,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	
 	private Balancer<Z, D> balancer;
 	private Dialect dialect;
+	private volatile boolean protectedH2Pair;
 	private Durability<Z, D> durability;
 	private DatabaseMetaDataCache<Z, D> databaseMetaDataCache;
 	private DatabaseClusterListener databaseMetaDataCacheListener;
@@ -253,6 +254,7 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	public void add(String databaseId) throws JMException
 	{
 		D database = this.configuration.getDatabaseFactory().createDatabase(databaseId);
+		configureDriver(database);
 		
 		if (this.configuration.getDatabaseMap().putIfAbsent(databaseId, database) != null)
 		{
@@ -665,7 +667,13 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 
 	@Override
 	public void addDatabase(D database) {
+		configureDriver(database);
 		this.configuration.getDatabaseMap().putIfAbsent(database.getId(),database);
+	}
+
+	/** 对端传回的库不携带本进程的连接策略。重加时库表可能暂时只剩一个成员。 */
+	private void configureDriver(D database) {
+		if (database instanceof DriverDatabase) ((DriverDatabase) database).setProtectedH2Pair(protectedH2Pair);
 	}
 
 	private void checkLocalDb() throws InterruptedException {
@@ -918,6 +926,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		
 		this.balancer = this.configuration.getBalancerFactory().createBalancer(new TreeSet<D>());
 		this.dialect = this.configuration.getDialectFactory().createDialect();
+		this.protectedH2Pair = dispatcherFactory != null && getNodeCount() == 2
+			&& this.dialect instanceof net.sf.hajdbc.dialect.h2.H2Dialect;
+		this.configuration.getDatabaseMap().values().forEach(this::configureDriver);
 		this.durability = this.configuration.getDurabilityFactory().createDurability(this);
 		this.executor = this.configuration.getExecutorProvider().getExecutor(this.configuration.getThreadFactory());
 		this.sinkSourceFactory = this.configuration.getInputSinkProvider().createInputSinkStrategy();
@@ -1426,8 +1437,10 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 						net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(DatabaseClusterImpl.this);
 					for (D database: DatabaseClusterImpl.this.configuration.getDatabaseMap().values())
 					{
-						if (recovery != null && !database.isLocal() && !recovery.allowAutomaticRestore(database.getId())) continue;
-						if(!activeDatabases.contains(database)) {
+						boolean automatic = recovery != null && !database.isLocal();
+						if (automatic && !recovery.allowAutomaticRestore(database.getId())) continue;
+						try {
+							if (activeDatabases.contains(database)) continue;
 							targetDatabaseId = database.getId();
 							try {
 								SynchronizationStrategy strategy = configuration.getSynchronizationStrategyMap().get(configuration.getDefaultSynchronizationStrategy());
@@ -1437,6 +1450,8 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 							} catch (SQLException e) {
 								logger.log(Level.WARN, e);
 							}
+						} finally {
+							if (automatic) recovery.discardAutomaticRestore();
 						}
 					}
 				}else {

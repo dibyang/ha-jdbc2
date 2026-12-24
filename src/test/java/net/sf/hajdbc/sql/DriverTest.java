@@ -86,6 +86,93 @@ public class DriverTest
 	}
 	
 	@Test
+	@SuppressWarnings("unchecked")
+	public void dynamicPairRegistrationRestoresLocalReconnectPolicy() throws Exception
+	{
+		net.sf.hajdbc.DatabaseClusterConfiguration<java.sql.Driver, DriverDatabase> config =
+			mock(net.sf.hajdbc.DatabaseClusterConfiguration.class, RETURNS_DEEP_STUBS);
+		java.util.concurrent.ConcurrentMap<String, DriverDatabase> databases = new java.util.concurrent.ConcurrentHashMap<>();
+		DriverDatabase original = new DriverDatabase();
+		original.setId("replica");
+		original.setLocation("jdbc:h2:tcp://127.0.0.1/test;AUTO_RECONNECT=TRUE");
+		databases.put("replica", original);
+		databases.put("primary", new DriverDatabase());
+		when(config.getDatabaseMap()).thenReturn(databases);
+		when(config.getDialectFactory().createDialect()).thenReturn(new net.sf.hajdbc.dialect.h2.H2Dialect());
+		// 只执行启动时的配置初始化，不启动通信通道。
+		IllegalStateException stop = new IllegalStateException("configuration complete");
+		when(config.getDurabilityFactory()).thenThrow(stop);
+		DatabaseClusterImpl<java.sql.Driver, DriverDatabase> cluster = new DatabaseClusterImpl<>("pair", config, null);
+		String root = System.getProperty("app.root");
+		java.nio.file.Path temp = java.nio.file.Files.createTempDirectory("driver-pair");
+		try {
+			System.setProperty("app.root", temp.toString());
+			try { cluster.start(); Assert.fail(); } catch (IllegalStateException expected) { Assert.assertSame(stop, expected); }
+		} finally {
+			if (root == null) System.clearProperty("app.root"); else System.setProperty("app.root", root);
+			java.nio.file.Files.deleteIfExists(temp.resolve("pair.token"));
+			java.nio.file.Files.delete(temp);
+		}
+		java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+		try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(bytes)) { out.writeObject(original); }
+		databases.remove("replica");
+		try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+			cluster.addDatabase((DriverDatabase) in.readObject());
+		}
+		assertReconnectDisabled(databases.remove("replica"));
+		DriverDatabase replacement = new DriverDatabase();
+		replacement.setId("replica");
+		when(config.getDatabaseFactory().createDatabase("replica")).thenReturn(replacement);
+		cluster.add("replica");
+		replacement.setLocation(original.getLocation());
+		assertReconnectDisabled(databases.get("replica"));
+	}
+
+	private static void assertReconnectDisabled(DriverDatabase database) throws SQLException
+	{
+		java.sql.Driver physical = mock(java.sql.Driver.class);
+		database.connect(physical, "");
+		java.util.Properties expected = new java.util.Properties();
+		expected.setProperty("AUTO_RECONNECT", "FALSE");
+		expected.setProperty("AUTO_SERVER", "FALSE");
+		verify(physical).connect("jdbc:h2:tcp://127.0.0.1/test", expected);
+	}
+
+	@Test
+	public void protectedPairOverridesReconnectWithoutChangingConfiguration() throws Exception
+	{
+		Assert.assertEquals(2680421589104737832L, java.io.ObjectStreamClass.lookup(DriverDatabase.class).getSerialVersionUID());
+		java.sql.Driver physical = mock(java.sql.Driver.class);
+		DriverDatabase db = new DriverDatabase();
+		java.util.Properties properties = new java.util.Properties();
+		properties.setProperty("auto_Reconnect", "TRUE");
+		properties.setProperty("AUTO_SERVER", "TRUE");
+		properties.setProperty("user", "sa");
+		for (String transport : new String[] {"tcp", "ssl"})
+		{
+			String base = "jdbc:h2:" + transport + "://127.0.0.1/test";
+			String url = base + ";aUtO_ReConnect=TRUE;NETWORK_TIMEOUT=5000;AUTO_SERVER=TRUE";
+			db.setLocation(url);
+			db.setProtectedH2Pair(false);
+			db.connectPhysical(physical, properties);
+			verify(physical).connect(eq(url), same(properties));
+			db.setProtectedH2Pair(true);
+			db.connectPhysical(physical, properties);
+			java.util.Properties expected = new java.util.Properties();
+			expected.setProperty("AUTO_RECONNECT", "FALSE");
+			expected.setProperty("AUTO_SERVER", "FALSE");
+			expected.setProperty("user", "sa");
+			verify(physical).connect(base + ";NETWORK_TIMEOUT=5000", expected);
+			Assert.assertEquals(url, db.getLocation());
+			Assert.assertEquals("TRUE", properties.getProperty("auto_Reconnect"));
+			Assert.assertEquals("TRUE", properties.getProperty("AUTO_SERVER"));
+		}
+		db.setLocation("jdbc:mock:test");
+		db.connectPhysical(physical, properties);
+		verify(physical).connect(eq("jdbc:mock:test"), same(properties));
+	}
+
+	@Test
 	public void connect() throws Exception
 	{
 		this.connect("jdbc:ha-jdbc:cluster1", "cluster1");

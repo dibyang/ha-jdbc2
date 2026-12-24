@@ -41,8 +41,17 @@ import net.sf.hajdbc.management.ManagedAttribute;
 @XmlType(name = "database")
 public class DriverDatabase extends AbstractDatabase<Driver>
 {
+	// 3.6.70、3.7.4 已部署的默认序列化编号。会话保护只属于本次启动。
+	private static final long serialVersionUID = 2680421589104737832L;
 	private static final String USER = "user"; //$NON-NLS-1$
 	private static final String PASSWORD = "password"; //$NON-NLS-1$
+	private transient volatile boolean protectedH2Pair;
+
+	/** 每次启动按实际集群配置设置，不写回数据库配置或 JDBC URL。 */
+	void setProtectedH2Pair(boolean enabled)
+	{
+		this.protectedH2Pair = enabled;
+	}
 
 	/**
 	 * {@inheritDoc}
@@ -81,7 +90,26 @@ public class DriverDatabase extends AbstractDatabase<Driver>
 			}
 		}
 		
-		return driver.connect(this.getLocation(), properties);
+		return connectPhysical(driver, properties);
+	}
+
+	/** 双机恢复会驱逐旧会话，不能让 H2 在 TCP 断开后以新会话重放旧语句。 */
+	Connection connectPhysical(Driver driver, Properties properties) throws SQLException
+	{
+		String url = getLocation();
+		if (protectedH2Pair && (url.startsWith("jdbc:h2:tcp:") || url.startsWith("jdbc:h2:ssl:")))
+		{
+			// H2 的 AUTO_SERVER 也会隐式启用重连。与持久恢复入口一样拒绝有歧义的转义分号。
+			if (url.contains("\\;")) throw new SQLException("Ambiguous H2 recovery URL");
+			url = url.replaceAll("(?i);AUTO_(?:RECONNECT|SERVER)=[^;]*", "");
+			// 两个分支可能共用调用方的 Properties，不能就地修改。
+			properties = properties == null ? new Properties() : (Properties) properties.clone();
+			properties.keySet().removeIf(key -> "AUTO_RECONNECT".equalsIgnoreCase(key.toString())
+				|| "AUTO_SERVER".equalsIgnoreCase(key.toString()));
+			properties.setProperty("AUTO_RECONNECT", "FALSE");
+			properties.setProperty("AUTO_SERVER", "FALSE");
+		}
+		return driver.connect(url, properties);
 	}
 
 	/**

@@ -4,14 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.channels.ClosedByInterruptException;
-import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
-import java.util.concurrent.TimeoutException;
 
+/** 本地进度和单主标记同读同写。文件任务超时后，迟到的任务仍须串行检查磁盘进度。 */
 public class TokenStore {
   static final Logger LOG = LoggerFactory.getLogger(TokenStore.class);
   public static final String ONLYHOST_TRUE = "1";
@@ -19,209 +18,122 @@ public class TokenStore {
   public static final String NEWLINE = "\n";
   static final TimeoutUtil timeoutUtil = new TimeoutUtil("TokenStore");
 
-  protected Path path ;
+  protected volatile Path path;
   private boolean local;
-  private volatile long lastModified = 0;
-  private volatile boolean onlyHost = false;
-  private volatile long token = 0;
+  private volatile Snapshot last = new Snapshot(0, false);
 
-  public TokenStore(Path path) {
-    this(path,false);
-  }
+  static final class Snapshot {
+    final long token;
+    final boolean onlyHost;
 
-  public TokenStore(Path path,boolean local) {
-    this.local = local;
-    this.setPath(path);
-  }
+    Snapshot(long token, boolean onlyHost) {
+      this.token = token;
+      this.onlyHost = onlyHost;
+    }
 
-  public void setPath(Path path) {
-    this.path = path;
-    checkPath(path, local);
-    lastModified = 0;
-  }
-
-  public Path getPath() {
-    return path;
-  }
-
-  public void setLocal(boolean local) {
-    this.local = local;
-  }
-
-  public boolean isLocal() {
-    return local;
-  }
-
-  private void checkMount() {
-    String arbiterPath = path.toString();
-    if(arbiterPath.startsWith(MountPathHolder.H.getMountPath())){
-      Path parent = Paths.get(arbiterPath).getParent();
-      if(!Files.exists(parent)){
-        try {
-          Files.createDirectories(parent);
-        } catch (IOException e) {
-          LOG.error("arbiter directory create failed:", e);
-        }
-      }
+    byte[] bytes() {
+      return (token + NEWLINE + (onlyHost ? ONLYHOST_TRUE : ONLYHOST_FALSE) + NEWLINE)
+          .getBytes(StandardCharsets.US_ASCII);
     }
   }
-  private void checkPath(final Path path, final boolean local) {
-    timeoutUtil.call(new Runnable() {
-      @Override
-      public void run() {
-        Path parent = path.getParent();
-        if(!local){
-          checkMount();
-        }else{
-          if(!Files.exists(parent)){
-            parent.toFile().mkdirs();
-          }
-        }
 
-        if(Files.exists(parent)){
-          if(!exists()){
-            try {
-              path.toFile().createNewFile();
-            } catch (ClosedByInterruptException e){
-              //ignore ClosedByInterruptException
-            } catch (IOException e) {
-              LOG.warn(null,e);
-            }
-          }
-        }
-      }
+  public TokenStore(Path path) {
+    this(path, false);
+  }
+
+  public TokenStore(Path path, boolean local) {
+    this.local = local;
+    setPath(path);
+  }
+
+  /** 保留旧版首次创建空文件的约定，不在文件任务内嵌套提交另一个任务。 */
+  public void setPath(Path path) {
+    this.path = path;
+    timeoutUtil.call(() -> {
+      Path parent = path.getParent();
+      if (parent != null && (local || path.toString().startsWith(MountPathHolder.H.getMountPath())))
+        Files.createDirectories(parent);
+      if (!Files.exists(path)) path.toFile().createNewFile();
+      return null;
     });
   }
 
+  public Path getPath() { return path; }
+  public void setLocal(boolean local) { this.local = local; }
+  public boolean isLocal() { return local; }
+
   public boolean exists() {
-    Boolean exists = timeoutUtil.call(new Task<Boolean>() {
-      @Override
-      public Boolean failed(Exception e) {
-        if(e instanceof TimeoutException){
-          token = 0;
+    return timeoutUtil.call(() -> Files.exists(path), false);
+  }
+
+  /** 共享仲裁须两行完整。旧本地文件可只有进度，首次创建可为空。 */
+  static Snapshot read(Path file, boolean strict) throws IOException {
+    List<String> lines = Files.readAllLines(file, StandardCharsets.US_ASCII);
+    if (!strict && lines.isEmpty()) return new Snapshot(0, false);
+    if (lines.size() != 2 && (strict || lines.size() != 1)) throw new IllegalArgumentException("Incomplete token");
+    String flag = lines.size() == 2 ? lines.get(1) : ONLYHOST_FALSE;
+    if (!ONLYHOST_TRUE.equals(flag) && !ONLYHOST_FALSE.equals(flag)) throw new IllegalArgumentException("Invalid host flag");
+    long token = Long.parseLong(lines.get(0));
+    if (token < 0) throw new IllegalArgumentException("Negative token");
+    return new Snapshot(token, ONLYHOST_TRUE.equals(flag));
+  }
+
+  /** 只有成功读到的本轮进度可用于选主或递增。 */
+  Snapshot current() {
+    return timeoutUtil.call(() -> change(null, null, false));
+  }
+
+  private synchronized Snapshot change(Long next, Boolean onlyHost, boolean force) throws IOException {
+    Path file = path;
+    Snapshot disk = read(file, false);
+    if (local && disk.token < last.token) throw new IOException("Local token regressed");
+    long value = next == null || (local && next < disk.token) ? disk.token : next;
+    boolean flag = onlyHost == null ? disk.onlyHost : onlyHost;
+    if (force || value != disk.token || flag != disk.onlyHost) {
+      Snapshot updated = new Snapshot(value, flag);
+      if (Thread.currentThread().isInterrupted()) return null;
+      if (local) {
+        // 超时/写入失败不能把原文件截断为零，临时文件与本地 token 同目录。
+        Path temp = Files.createTempFile(file.toAbsolutePath().getParent(), ".ha-token-", ".tmp");
+        try {
+          Files.write(temp, updated.bytes());
+          Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+          Files.deleteIfExists(temp);
         }
-        return false;
+      } else {
+        Files.write(file, updated.bytes());
       }
-
-      @Override
-      public void success(Boolean value) {
-
-      }
-
-      @Override
-      public Boolean call() throws Exception {
-        return Files.exists(path);
-      }
-    }, false);
-    return exists;
+      disk = updated;
+    }
+    last = disk;
+    return disk;
   }
 
   public boolean isOnlyHost() {
-    reload();
-    return onlyHost;
+    Snapshot snapshot = current();
+    return snapshot != null && snapshot.onlyHost;
   }
 
   public void setOnlyHost(boolean onlyHost) {
-    reload();
-    if(this.onlyHost!=onlyHost) {
-      this.onlyHost = onlyHost;
-      save();
-    }
+    timeoutUtil.call(() -> change(null, onlyHost, false));
   }
 
-  public void update(long token){
-    reload();
-    if(this.token != token) {
-      this.token = token;
-      save();
-    }
+  public void update(long token) {
+    advance(token);
+  }
+
+  boolean advance(long token) {
+    Snapshot result = timeoutUtil.call(() -> change(token, null, false));
+    return result != null && result.token == token;
   }
 
   public long getToken() {
-    reload();
-    return token;
+    Snapshot snapshot = current();
+    return snapshot != null ? snapshot.token : last.token;
   }
 
-  private void reload() {
-    if(exists()) {
-      timeoutUtil.call(new Task() {
-
-        @Override
-        public Object failed(Exception e) {
-          if(e instanceof TimeoutException){
-            token = 0;
-          }
-          return null;
-        }
-
-        @Override
-        public void success(Object value) {
-
-        }
-
-        @Override
-        public Object call() {
-          if (path.toFile().lastModified() != lastModified) {
-            lastModified = path.toFile().lastModified();
-            synchronized (this) {
-
-              try {
-                List<String> lines = Files.readAllLines(path, Charset.defaultCharset());
-                if (lines.size() > 0) {
-                  Long token = parseLong(lines.get(0));
-                  if (token != null) {
-                    TokenStore.this.token = token;
-                    if (lines.size() > 1) {
-                      onlyHost = ONLYHOST_TRUE.equals(lines.get(1));
-                    }
-                  }
-                }
-              } catch (ClosedByInterruptException e){
-                //ignore ClosedByInterruptException
-              } catch (Exception e) {
-                LOG.warn(null,e);
-              }
-            }
-          }
-          return null;
-        }
-
-        private Long parseLong(String value) {
-          try {
-            return Long.parseLong(value);
-          }catch (NumberFormatException e){
-           //ignore  NumberFormatException
-          }
-          return null;
-        }
-      });
-
-    }
+  public void save() {
+    timeoutUtil.call(() -> change(null, null, true));
   }
-
-  public void save(){
-    synchronized (this){
-      if(exists()) {
-        timeoutUtil.call(new Runnable() {
-          @Override
-          public void run() {
-            StringBuilder builder = new StringBuilder();
-
-            builder.append(token).append(NEWLINE);
-            builder.append(onlyHost?ONLYHOST_TRUE:ONLYHOST_FALSE).append(NEWLINE);
-
-            try{
-              Files.write(path,builder.toString().getBytes());
-              lastModified = path.toFile().lastModified();
-            } catch (ClosedByInterruptException e){
-              //ignore ClosedByInterruptException
-            } catch (IOException e) {
-              LOG.warn(null,e);
-            }
-          }
-        });
-      }
-    }
-  }
-
 }

@@ -27,12 +27,21 @@ public class NodeHealthCommand<Z, D extends Database<Z>> implements Command<Node
 	private static final long serialVersionUID = 1L;
 	// 旧命令没有该字段，反序列化时为 false。不能用编译期常量代替实例字段。
 	private boolean understandsRecoveryEligibility = true;
+	private boolean coldConflict;
+
+	public NodeHealthCommand() {}
+
+	NodeHealthCommand(boolean coldConflict) {
+		this.coldConflict = coldConflict;
+	}
 
 
 	@Override
 	public NodeHealth execute(StateCommandContext<Z, D> context) {
 		ClusterHealth health = context.getHealth();
 		if(health!=null){
+			if (coldConflict && health instanceof ClusterHealthImpl)
+				((ClusterHealthImpl) health).recordColdConflict();
 			NodeHealth snapshot = health.getNodeHealth();
 			// 3.6.x 只排除 offline，否则会在锁通道收敛前持本地写锁等待远端。
 			if (!understandsRecoveryEligibility && snapshot != null && snapshot.getState() == NodeState.ready

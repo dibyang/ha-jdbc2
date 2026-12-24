@@ -189,6 +189,8 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
     public final boolean eligible;
     public final String restoreStage;
     public final String failedImport;
+    /** 旧接收端反序列化为 false，发起端仍向它发送原有的全量基线。 */
+    public final boolean supportsStandbyMarker;
 
     public Reply(Status status, String target, String identity, String localDatabase, Member localState, Member localLock,
         H2ActivationIntent.Snapshot intent, long generation, long operationEpoch, boolean running) {
@@ -224,6 +226,7 @@ public final class H2RecoveryCommand implements SyncCommand<H2RecoveryCommand.Re
         MembershipSnapshot stateView, MembershipSnapshot lockView, String inputPath, boolean eligible, String restoreStage,
         String failedImport) {
       this.failedImport = failedImport;
+      this.supportsStandbyMarker = true;
       this.restoreStage = restoreStage;
       this.protocol = PROTOCOL_VERSION;
       this.status = status; this.target = target; this.targetIdentity = identity; this.localDatabase = localDatabase;

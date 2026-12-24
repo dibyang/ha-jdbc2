@@ -74,11 +74,15 @@ public final class H2RecoveryProcessHelper {
       when(cluster.getLocalDatabase()).thenReturn(mine);
       net.sf.hajdbc.balancer.Balancer routes = mock(net.sf.hajdbc.balancer.Balancer.class);
       when(cluster.getBalancer()).thenReturn(routes);
-      when(routes.contains(mine)).thenReturn(true);
+      boolean[] primary = {ordinal == 0};
+      when(routes.contains(mine)).thenAnswer(call -> primary[0]);
       // 此夹具没有启动选主线程。发起端模拟已选主，实际成员身份仍由双通道确认。
       net.sf.hajdbc.state.health.ClusterHealth health = mock(net.sf.hajdbc.state.health.ClusterHealth.class);
       when(state.getHealth()).thenReturn(health);
-      when(health.isHost()).thenReturn(true);
+      when(health.isHost()).thenAnswer(call -> primary[0]);
+      when(health.getState()).thenAnswer(call -> primary[0] ? net.sf.hajdbc.state.distributed.NodeState.host
+          : net.sf.hajdbc.state.distributed.NodeState.ready);
+      when(health.getHost()).thenAnswer(call -> state.getMember(primary[0] == (ordinal == 0) ? "source" : "target"));
       net.sf.hajdbc.state.health.NodeHealth peer = new net.sf.hajdbc.state.health.NodeHealth();
       peer.setState(net.sf.hajdbc.state.distributed.NodeState.ready);
       peer.setLocalDatabaseActive(false);
@@ -128,7 +132,10 @@ public final class H2RecoveryProcessHelper {
           String[] request = line.split(" ", 2); String result;
           try {
             switch (request[1]) {
-              case "DISCOVER": coordinator.discover(); result = "OK"; break;
+              case "DISCOVER":
+                coordinator.discover();
+                primary[0] = coordinator.isEligible("source") == (ordinal == 0);
+                result = "OK"; break;
               case "EMPTY_FIXTURE":
                 if (ordinal != 1) throw new IllegalStateException();
                 sql(mine.getLocation(), "DROP TABLE OLD_DATA");

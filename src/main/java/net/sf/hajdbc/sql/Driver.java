@@ -156,7 +156,7 @@ public final class Driver extends AbstractDriver
 			@Override
 			public Connection invoke(DriverDatabase database, java.sql.Driver driver) throws SQLException
 			{
-				return driver.connect(database.getLocation(), properties);
+				return database.connectPhysical(driver, properties);
 			}
 		};
 		

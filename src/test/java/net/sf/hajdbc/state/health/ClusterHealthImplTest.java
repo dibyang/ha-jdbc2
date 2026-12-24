@@ -5,10 +5,16 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import net.sf.hajdbc.DatabaseCluster;
 import net.sf.hajdbc.MockDatabase;
@@ -16,7 +22,9 @@ import net.sf.hajdbc.balancer.Balancer;
 import net.sf.hajdbc.distributed.Member;
 import net.sf.hajdbc.distributed.jgroups.AddressMember;
 import net.sf.hajdbc.exception.StartFailException;
+import net.sf.hajdbc.lock.LockManager;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
+import net.sf.hajdbc.state.distributed.NodeState;
 import net.sf.hajdbc.util.HaJdbcPaths;
 
 import org.jgroups.Address;
@@ -68,6 +76,477 @@ public class ClusterHealthImplTest
 	}
 
 	@Test
+	public void pairRequiresFreshMountedTokenEvenBeforeWatchdogRuns() throws Exception
+	{
+		Path mounts = temporaryFolder.newFile("mounts").toPath();
+		Path volume = temporaryFolder.newFolder("volume").toPath();
+		Path token = Files.createDirectory(volume.resolve(".sconf")).resolve("cluster-health-test.token");
+		System.setProperty(HaJdbcPaths.MOUNTS_FILE_PROPERTY, mounts.toString());
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		try {
+			FileTime original = Files.getLastModifiedTime(mounts);
+			Files.write(token, java.util.Arrays.asList("1742", "0"));
+			Files.write(mounts, Collections.singletonList("none " + volume + " ext4 rw 0 0"));
+			Files.write(PathHelper.helper.get("cluster-health-test.token"), java.util.Arrays.asList("964823", "0"));
+			NodeHealth waiting = health.getNodeHealth();
+			Assert.assertEquals(964823, waiting.getLocal());
+			Assert.assertFalse(waiting.isValidLocal());
+			Assert.assertFalse(waiting.isEmpty());
+			Files.write(mounts, Collections.singletonList("none " + volume + " LeoFS rw 0 0"));
+			Files.setLastModifiedTime(mounts, original);
+			Assert.assertTrue(health.getNodeHealth().isValidLocal());
+			FileTime stamp = Files.getLastModifiedTime(token);
+			Files.write(token, java.util.Arrays.asList("1653900", "0"));
+			Files.setLastModifiedTime(token, stamp);
+			NodeHealth behind = health.getNodeHealth();
+			Assert.assertEquals(1653900, behind.getArbiter());
+			Assert.assertFalse(behind.isValidLocal());
+			Files.write(mounts, Collections.<String>emptyList());
+			Assert.assertEquals(-1L, health.getNodeHealth().getArbiter());
+		} finally { health.stop(); }
+	}
+
+	@Test
+	public void missingOrUnreadableArbitrationNeverReusesPositiveToken() throws Exception
+	{
+		Path mounts = temporaryFolder.newFile("mounts").toPath();
+		Path volume = temporaryFolder.newFolder("volume").toPath();
+		Path token = Files.createDirectory(volume.resolve(".sconf")).resolve("proof.token");
+		System.setProperty(HaJdbcPaths.MOUNTS_FILE_PROPERTY, mounts.toString());
+		Files.write(mounts, Collections.singletonList("none " + volume + " LeoFS rw 0 0"));
+		Arbiter arbiter = new Arbiter("proof");
+		arbiter.updateShared(10);
+		arbiter.retryShared(() -> true);
+		Assert.assertEquals(10, arbiter.sharedToken());
+		for (String bad : java.util.Arrays.asList("1", "1\n", "1\n2\n", "1\n0\n3\n", "-1\n0\n")) {
+			Files.write(token, bad.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+			Assert.assertEquals(-1, arbiter.sharedToken());
+		}
+		Files.write(token, new byte[0]);
+		Assert.assertEquals(-1, arbiter.sharedToken());
+		Files.write(token, Collections.singletonList("broken"));
+		Assert.assertEquals(-1, arbiter.sharedToken());
+		Files.delete(token);
+		Files.createDirectory(token);
+		Assert.assertEquals(-1, arbiter.sharedToken());
+		Files.delete(token);
+		Assert.assertEquals(-1, arbiter.sharedToken());
+		Files.write(token, java.util.Arrays.asList("23", "0"));
+		Assert.assertEquals(23, arbiter.sharedToken());
+		Files.delete(mounts);
+		arbiter.updateShared(24);
+		arbiter.retryShared(() -> true);
+		Assert.assertEquals(24, arbiter.getLocalTokenStore().getToken());
+		Assert.assertEquals("23", Files.readAllLines(token).get(0));
+		Assert.assertEquals(-1, arbiter.sharedToken());
+		Files.write(mounts, Collections.singletonList("none " + volume + " LeoFS rw 0 0"));
+		arbiter.retryShared(() -> false);
+		Assert.assertEquals(23, arbiter.sharedToken());
+		arbiter.retryShared(() -> true);
+		Assert.assertEquals(24, arbiter.sharedToken());
+		Files.write(token, java.util.Arrays.asList("30", "0"));
+		arbiter.updateShared(25);
+		arbiter.retryShared(() -> true);
+		Assert.assertEquals(30, arbiter.sharedToken());
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void newerSharedTokenVetoesStaleSoleHostDuringColdStart() throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID());
+		NodeHealth node = new NodeHealth();
+		node.setLocal(100);
+		node.setLastOnlyHost(true);
+		node.setArbiter(120);
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(manager.getMembers()).thenReturn(Collections.singletonList(a));
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class)))
+			.thenReturn(new java.util.HashMap<>(Collections.singletonMap(a, node)));
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ",");
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			long begin = System.nanoTime() - java.util.concurrent.TimeUnit.SECONDS.toNanos(12);
+			Assert.assertNotNull(elect.invoke(health, begin)); // 旧版本响应
+			node.setLocalDatabaseActive(false);
+			Assert.assertNull(elect.invoke(health, begin));
+			node.setArbiter(-1);
+			Assert.assertNull(elect.invoke(health, begin)); // 已见过的冲突不能因读失败而消失
+			Assert.assertTrue(new LocalTokenStore("cluster-health-test.token").hasConflict());
+		} finally {
+			restore(hosts, previous);
+			health.stop();
+		}
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void completePairPrefersHigherProgressBeforePartialArbitration() throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
+		NodeHealth slow = new NodeHealth(), newer = new NodeHealth();
+		slow.setLocal(6664); slow.setArbiter(6664);
+		newer.setLocal(6901); newer.setArbiter(-1); newer.setLastOnlyHost(true);
+		java.util.Map<Member, NodeHealth> replies = new java.util.LinkedHashMap<>();
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(manager.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ","); // 只验证已收齐响应后的决策，不进行真实网络探测。
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			long begin = System.nanoTime() - java.util.concurrent.TimeUnit.SECONDS.toNanos(12);
+			replies.put(a, slow); replies.put(b, newer);
+			// 旧版优先使用有效仲裁，即使另一端 token 更大。
+			Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			newer.setLocalDatabaseActive(false);
+			Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			slow.setLocalDatabaseActive(false);
+			Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			replies.remove(a); replies.put(a, slow);
+			newer.setLastOnlyHost(false);
+			slow.setLastOnlyHost(true); slow.setArbiter(-1);
+			// 模拟 3.6.x 成员。无有效仲裁时仍优先上次单主。
+			NodeHealth legacy = new NodeHealth();
+			legacy.setLocal(6664); legacy.setArbiter(-1); legacy.setLastOnlyHost(true);
+			replies.put(a, legacy);
+			Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			replies.put(a, slow);
+			Assert.assertNull(elect.invoke(health, begin));
+			slow.setLastOnlyHost(false);
+			Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			// doElect 只返回候选，实际收到主机确认后才解除跨启动的单机限制。
+			when(manager.getLocal()).thenReturn(b);
+			when(manager.getDatabaseCluster().getLocalDatabase()).thenReturn(mock(net.sf.hajdbc.Database.class));
+			health.host(b, 6901);
+			Assert.assertFalse(new LocalTokenStore("cluster-health-test.token").hasConflict());
+			newer.setLocal(-1);
+			Assert.assertNull(elect.invoke(health, begin));
+			newer.setLocal(6901);
+			for (net.sf.hajdbc.state.distributed.NodeState state : java.util.Arrays.asList(
+					net.sf.hajdbc.state.distributed.NodeState.host, net.sf.hajdbc.state.distributed.NodeState.backup)) {
+				slow.setState(state);
+				Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+			}
+			slow.setState(net.sf.hajdbc.state.distributed.NodeState.offline);
+			newer.setRecoveryEligible(false);
+			Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+		} finally {
+			restore(hosts, previous);
+			health.stop();
+		}
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void equalProgressUsesUniqueSoleHostRegardlessOfOrderAndConflictingFlagsWait() throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
+		NodeHealth old = new NodeHealth(), last = new NodeHealth();
+		for (NodeHealth n : java.util.Arrays.asList(old, last)) {
+			n.setLocalDatabaseActive(false);
+			n.setLocal(100);
+			n.setArbiter(100);
+		}
+		last.setLastOnlyHost(true);
+		java.util.Map<Member, NodeHealth> replies = new java.util.LinkedHashMap<>();
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(manager.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ",");
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			long begin = System.nanoTime() - TimeUnit.SECONDS.toNanos(12);
+			replies.put(a, old); replies.put(b, last);
+			for (int i = 0; i < 2; i++) {
+				Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+				old.setLastOnlyHost(true);
+				Assert.assertNull(elect.invoke(health, begin));
+				last.setLocal(99);
+				Assert.assertNull(elect.invoke(health, begin));
+				old.setLastOnlyHost(false); last.setLocal(100);
+				replies.put(a, replies.remove(a));
+			}
+			// 等待选主锁的一端可能先退出。仅剩的低进度单主不能靠缩小后的视图推翻冲突。
+			old.setLocal(101);
+			Assert.assertNull(elect.invoke(health, begin));
+			replies.remove(a);
+			when(manager.getMembers()).thenReturn(Collections.singletonList(b));
+			long expired = System.nanoTime() - TimeUnit.MINUTES.toNanos(4);
+			Assert.assertNull(elect.invoke(health, begin));
+			Assert.assertNull(elect.invoke(health, expired));
+			// 双端重新到齐且证据一致，允许正常选主。
+			when(manager.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+			replies.put(a, old);
+			last.setLocal(101);
+			Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(health, begin)).getKey());
+		} finally { restore(hosts, previous); health.stop(); }
+	}
+
+	@Test(timeout = 10000)
+	public void conflictSeenDuringStartupDelayMustSurviveViewShrink() throws Exception
+	{
+		assertConflictSurvivesViewShrink(",", System.nanoTime());
+	}
+
+	@Test(timeout = 10000)
+	public void partialTcpProbeMustNotEraseTwoConflictingReplies() throws Exception
+	{
+		try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+			assertConflictSurvivesViewShrink("127.0.0.1[" + listener.getLocalPort() + "]",
+				System.nanoTime() - TimeUnit.SECONDS.toNanos(12));
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private void assertConflictSurvivesViewShrink(String initialHosts, long begin) throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(manager.getLocal()).thenReturn(b);
+		when(manager.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+		java.util.Map<Member, NodeHealth> replies = new java.util.LinkedHashMap<>();
+		NodeHealth higher = new NodeHealth(), sole = new NodeHealth();
+		higher.setLocalDatabaseActive(false);
+		higher.setLocal(100);
+		sole.setLocalDatabaseActive(false);
+		sole.setLocal(99);
+		sole.setLastOnlyHost(true);
+		replies.put(a, higher);
+		replies.put(b, sole);
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ",");
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			// 混跑和无冲突双机都要保留等待期，不能产生冲突标记。
+			NodeHealth legacy = new NodeHealth();
+			legacy.setLocal(100);
+			replies.put(a, legacy);
+			Assert.assertNull(elect.invoke(health, System.nanoTime()));
+			replies.put(a, higher);
+			higher.setLocal(99);
+			Assert.assertNull(elect.invoke(health, System.nanoTime()));
+			Assert.assertFalse(new LocalTokenStore("cluster-health-test.token").hasConflict());
+			higher.setLocal(100);
+			// 两个健康回复已到达，即使还在等待期内或 TCP 探测只连通一个端口也不能丢失冲突。
+			System.setProperty(hosts, initialHosts);
+			Assert.assertNull(elect.invoke(health, begin));
+			System.setProperty(hosts, ",");
+			replies.remove(a);
+			when(manager.getMembers()).thenReturn(Collections.singletonList(b));
+			Assert.assertNull(elect.invoke(health, System.nanoTime() - TimeUnit.SECONDS.toNanos(12)));
+			Assert.assertTrue(new LocalTokenStore("cluster-health-test.token").hasConflict());
+		} finally { restore(hosts, previous); health.stop(); }
+	}
+
+	@Test(timeout = 10000)
+	@SuppressWarnings("unchecked")
+	public void conflictNotifiedToWaitingPeerSurvivesManagerRestartUntilPairAgrees() throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(manager.getDatabaseCluster().getLocalDatabase()).thenReturn(mock(net.sf.hajdbc.Database.class));
+		when(manager.getLocal()).thenReturn(b);
+		LocalTokenStore progress = new LocalTokenStore("cluster-health-test.token");
+		progress.update(99);
+		progress.setOnlyHost(true);
+		ClusterHealthImpl waiting = new ClusterHealthImpl(manager);
+		try {
+			when(manager.getHealth()).thenReturn(waiting);
+			new NodeHealthCommand().execute(manager);
+			Assert.assertFalse(progress.hasConflict());
+			new NodeHealthCommand(true).execute(manager);
+			new NodeHealthCommand(true).execute(manager);
+			Assert.assertTrue(progress.hasConflict());
+		} finally { waiting.stop(); }
+		ClusterHealthImpl restarted = new ClusterHealthImpl(manager);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ",");
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			long begin = System.nanoTime() - TimeUnit.SECONDS.toNanos(12);
+			java.util.Map<Member, NodeHealth> replies = new java.util.LinkedHashMap<>();
+			NodeHealth local = restarted.getNodeHealth(), peer = new NodeHealth();
+			local.setLocalDatabaseActive(false);
+			replies.put(b, local);
+			when(manager.getMembers()).thenReturn(Collections.singletonList(b));
+			when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
+			Assert.assertNull(elect.invoke(restarted, begin));
+			Assert.assertEquals(99, progress.getToken());
+			Assert.assertTrue(progress.isOnlyHost());
+			when(manager.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+			peer.setLocalDatabaseActive(false);
+			peer.setLocal(100);
+			peer.setRecoveryEligible(false);
+			replies.put(a, peer);
+			Assert.assertNull(elect.invoke(restarted, begin));
+			peer.setRecoveryEligible(true);
+			peer.setLocal(99);
+			Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(restarted, begin)).getKey());
+			restarted.host(b, 99);
+			Assert.assertFalse(progress.hasConflict());
+		} finally { restore(hosts, previous); restarted.stop(); }
+	}
+
+	@Test(timeout = 10000)
+	@SuppressWarnings("unchecked")
+	public void readyBeforeElectionPreservesSoleHostEvidence() throws Exception
+	{
+		DistributedStateManager manager = stateManager("192.0.2.1");
+		DatabaseCluster cluster = manager.getDatabaseCluster();
+		when(cluster.getNodeCount()).thenReturn(2);
+		when(cluster.getLocalDatabase()).thenReturn(mock(net.sf.hajdbc.Database.class));
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		try {
+			LocalTokenStore progress = new LocalTokenStore("cluster-health-test.token");
+			progress.update(99);
+			progress.setOnlyHost(true);
+			health.setState(net.sf.hajdbc.state.distributed.NodeState.ready);
+			Method tick = ClusterHealthImpl.class.getDeclaredMethod("watchNotHostNode");
+			tick.setAccessible(true);
+			tick.invoke(health);
+			Assert.assertTrue(health.getNodeHealth().isLastOnlyHost());
+			Assert.assertEquals(99, progress.getToken());
+		} finally { health.stop(); }
+	}
+
+	@Test(timeout = 20000)
+	@SuppressWarnings("unchecked")
+	public void coldStartAfterBackupServedWithMissedTokenMessages() throws Exception
+	{
+		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
+		DistributedStateManager left = stateManager(), right = stateManager();
+		when(left.getDatabaseCluster().getId()).thenReturn("left");
+		when(right.getDatabaseCluster().getId()).thenReturn("right");
+		when(left.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(right.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		System.setProperty(HaJdbcPaths.MOUNTS_FILE_PROPERTY, temporaryFolder.newFile("mounts").getPath());
+		ClusterHealthImpl old = new ClusterHealthImpl(left), promoted = new ClusterHealthImpl(right);
+		Method tick = ClusterHealthImpl.class.getDeclaredMethod("updateNewToken");
+		tick.setAccessible(true);
+		try {
+			old.setState(net.sf.hajdbc.state.distributed.NodeState.host);
+			promoted.setState(net.sf.hajdbc.state.distributed.NodeState.backup);
+			old.updateToken(98); promoted.updateToken(98);
+			// 模拟双写成功、两次健康线程进度通知均未到达 B。
+			for (int i = 0; i < 2; i++) { old.incrementToken(); tick.invoke(old); }
+			old.stop();
+			promoted.setState(net.sf.hajdbc.state.distributed.NodeState.host);
+			new LocalTokenStore("right.token").setOnlyHost(true);
+			promoted.incrementToken(); tick.invoke(promoted);
+		} finally { old.stop(); promoted.stop(); }
+		ClusterHealthImpl first = new ClusterHealthImpl(left), second = new ClusterHealthImpl(right);
+		String hosts = "jgroups.tcpping.initial_hosts", previous = System.getProperty(hosts);
+		try {
+			System.setProperty(hosts, ",");
+			java.util.Map<Member, NodeHealth> replies = new java.util.LinkedHashMap<>();
+			replies.put(a, first.getNodeHealth()); replies.put(b, second.getNodeHealth());
+			Assert.assertEquals(100, replies.get(a).getLocal());
+			Assert.assertEquals(99, replies.get(b).getLocal());
+			Assert.assertTrue(replies.get(b).isLastOnlyHost());
+			when(left.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
+			when(left.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			elect.setAccessible(true);
+			// 模拟已安装 H2 恢复运行时的两个成员。旧成员不报告活动状态。
+			for (NodeHealth reply : replies.values()) reply.setLocalDatabaseActive(false);
+			long begin = System.nanoTime() - TimeUnit.SECONDS.toNanos(12);
+			Assert.assertNull(elect.invoke(first, begin));
+			replies.put(a, replies.remove(a));
+			Assert.assertNull(elect.invoke(first, begin));
+			replies.get(b).setState(net.sf.hajdbc.state.distributed.NodeState.backup);
+			Assert.assertEquals(b, ((java.util.Map.Entry) elect.invoke(first, begin)).getKey());
+			replies.get(b).setState(net.sf.hajdbc.state.distributed.NodeState.offline);
+			replies.get(b).setLastOnlyHost(false);
+			Assert.assertEquals(a, ((java.util.Map.Entry) elect.invoke(first, begin)).getKey());
+		} finally { restore(hosts, previous); first.stop(); second.stop(); }
+	}
+
+	@Test(timeout = 20000)
+	public void blockedFileWorkersCannotResetOrAdvanceLocalProgress() throws Exception
+	{
+		LocalTokenStore local = new LocalTokenStore("busy.token");
+		local.update(6901);
+		local.setOnlyHost(true);
+		CountDownLatch started = new CountDownLatch(2), release = new CountDownLatch(1);
+		ExecutorService callers = Executors.newFixedThreadPool(2);
+		try {
+			for (int i = 0; i < 2; i++) {
+				callers.submit(() -> TokenStore.timeoutUtil.call(() -> {
+					started.countDown();
+					return release.await(12, TimeUnit.SECONDS);
+				}, false, 14, TimeUnit.SECONDS));
+			}
+			Assert.assertTrue(started.await(3, TimeUnit.SECONDS));
+			Assert.assertNull(local.current());
+			Assert.assertEquals(6901, local.getToken());
+			Assert.assertFalse(local.advance(6902));
+		} finally {
+			release.countDown();
+			callers.shutdown();
+			Assert.assertTrue(callers.awaitTermination(3, TimeUnit.SECONDS));
+		}
+		Assert.assertEquals(6901, local.current().token);
+		Assert.assertTrue(local.isOnlyHost());
+		local.update(6902);
+		local.update(6664);
+		Assert.assertEquals(6902, new LocalTokenStore("busy.token").getToken());
+	}
+
+	@Test
+	public void invalidLocalReadCannotProduceOrPublishTokenOne() throws Exception
+	{
+		DistributedStateManager manager = stateManager();
+		when(manager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		try {
+			Path local = PathHelper.helper.get("cluster-health-test.token");
+			Path mounts = temporaryFolder.newFile("mounts").toPath();
+			Path volume = temporaryFolder.newFolder("progress").toPath();
+			System.setProperty(HaJdbcPaths.MOUNTS_FILE_PROPERTY, mounts.toString());
+			Path shared = Files.createDirectory(volume.resolve(".sconf")).resolve(local.getFileName());
+			Files.write(shared, java.util.Arrays.asList("6664", "0"));
+			Files.write(local, java.util.Arrays.asList("6901", "1"));
+			Assert.assertEquals(6901, health.getNodeHealth().getLocal());
+			Files.write(local, Collections.singletonList("broken"));
+			Assert.assertEquals(-1, health.getNodeHealth().getLocal());
+			Assert.assertFalse(health.getNodeHealth().isLastOnlyHost());
+			health.setState(net.sf.hajdbc.state.distributed.NodeState.host);
+			Method tick = ClusterHealthImpl.class.getDeclaredMethod("updateNewToken");
+			tick.setAccessible(true);
+			health.incrementToken();
+			tick.invoke(health);
+			Assert.assertEquals("broken", Files.readAllLines(local).get(0));
+			Files.write(local, java.util.Arrays.asList("6901", "1"));
+			tick.invoke(health);
+			Assert.assertEquals("6902", Files.readAllLines(local).get(0));
+			Assert.assertEquals("6664", Files.readAllLines(shared).get(0));
+			Files.write(mounts, Collections.singletonList("none " + volume + " LeoFS rw 0 0"));
+			tick.invoke(health);
+			Assert.assertEquals("6902", Files.readAllLines(shared).get(0));
+		} finally { health.stop(); }
+	}
+
+	@Test
 	public void startPropagatesStartupFailureInsteadOfExitingJvm()
 	{
 		DistributedStateManager stateManager = stateManager();
@@ -98,6 +577,83 @@ public class ClusterHealthImplTest
 
 		Assert.assertTrue(executorService(health, "scheduledService").isShutdown());
 		Assert.assertTrue(executorService(health, "executorService").isShutdown());
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void missingHealthRepliesDoNotElectAndNextLegacyReplyStillWorks() throws Exception
+	{
+		DistributedStateManager manager = stateManager();
+		Member member = new AddressMember(UUID.randomUUID());
+		NodeHealth legacy = new NodeHealth();
+		legacy.setState(NodeState.host);
+		when(manager.getMembers()).thenReturn(Collections.singletonList(member));
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class)))
+			.thenReturn(null).thenReturn(Collections.singletonMap(member, legacy));
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		try {
+			Method round = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
+			round.setAccessible(true);
+			Assert.assertNull(round.invoke(health, System.nanoTime()));
+			verify(manager, never()).getMembers();
+			java.util.Map.Entry<?, ?> selected = (java.util.Map.Entry<?, ?>) round.invoke(health, System.nanoTime());
+			Assert.assertEquals(member, selected.getKey());
+		} finally { health.stop(); }
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void stoppedElectionWaiterReleasesLockWithoutPollingClosedChannel() throws Exception
+	{
+		DistributedStateManager manager = stateManager();
+		LockManager locks = mock(LockManager.class);
+		java.util.concurrent.locks.Lock lock = mock(java.util.concurrent.locks.Lock.class);
+		when(manager.getDatabaseCluster().getLockManager()).thenReturn(locks);
+		when(locks.onlyLock(ClusterHealthImpl.HOST_ELECT)).thenReturn(lock);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		org.mockito.Mockito.doAnswer(call -> {
+			health.stop();
+			return null;
+		}).when(lock).lockInterruptibly();
+		try {
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("elect");
+			elect.setAccessible(true);
+			elect.invoke(health);
+			verify(lock).unlock();
+			verify(manager, never()).executeAll(org.mockito.Matchers.any(NodeHealthCommand.class));
+		} finally { health.stop(); }
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void startupTimeoutDiscardsInFlightElectionAndReleasesLock() throws Exception
+	{
+		DistributedStateManager manager = stateManager();
+		LockManager locks = mock(LockManager.class);
+		java.util.concurrent.locks.Lock lock = mock(java.util.concurrent.locks.Lock.class);
+		when(manager.getDatabaseCluster().getLockManager()).thenReturn(locks);
+		when(locks.onlyLock(ClusterHealthImpl.HOST_ELECT)).thenReturn(lock);
+		Member local = new AddressMember(UUID.randomUUID());
+		when(manager.getLocal()).thenReturn(local);
+		when(manager.getMembers()).thenReturn(Collections.singletonList(local));
+		NodeHealth candidate = new NodeHealth();
+		candidate.setState(NodeState.host);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		// 启动超时关闭健康服务时，本轮请求已发出，通道仍可能返回有效的旧结果。
+		when(manager.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenAnswer(call -> {
+			health.stop();
+			return Collections.singletonMap(local, candidate);
+		});
+		try {
+			Method elect = ClusterHealthImpl.class.getDeclaredMethod("elect");
+			elect.setAccessible(true);
+			elect.invoke(health);
+			Assert.assertNull(health.getHost());
+			Assert.assertEquals(NodeState.offline, health.getState());
+			verify(lock).unlock();
+			verify(manager, never()).getMembers();
+			verify(manager).executeAll(org.mockito.Matchers.any(NodeHealthCommand.class));
+		} finally { health.stop(); }
 	}
 
 	@Test

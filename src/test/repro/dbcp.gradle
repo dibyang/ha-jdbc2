@@ -46,6 +46,7 @@ allprojects {
             }
             systemProperty 'h2.bindAddress', '127.0.0.1'
             systemProperty 'lab.baseline', p.hasProperty('dbcpBaseline')
+            systemProperty 'lab.reconnect', p.hasProperty('reconnectLab')
             if (!p.hasProperty('commitLab')) timeout = java.time.Duration.ofSeconds(150)
         }
     }

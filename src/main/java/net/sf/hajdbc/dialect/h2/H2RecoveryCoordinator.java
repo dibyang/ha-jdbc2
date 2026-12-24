@@ -14,6 +14,8 @@ import net.sf.hajdbc.DatabaseCluster;
 import net.sf.hajdbc.distributed.Member;
 import net.sf.hajdbc.distributed.MembershipSnapshot;
 import net.sf.hajdbc.lock.distributed.DistributedLockManager;
+import net.sf.hajdbc.state.DatabaseEvent;
+import net.sf.hajdbc.state.distributed.DeactivationCommand;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
 import net.sf.hajdbc.state.health.NodeHealth;
 import net.sf.hajdbc.state.health.NodeHealthCommand;
@@ -31,8 +33,6 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
   private final DistributedLockManager locks;
   private final DatabaseCluster<Z, D> cluster;
   private final ReentrantLock operationLock = new ReentrantLock();
-  // 仅在持锁读取对端健康状态时允许并发采集，进入恢复决策前结束。
-  private volatile boolean observingPeer;
   private volatile boolean discovered;
   private volatile boolean stopped;
   private final Map<String, Long> settled = new HashMap<>();
@@ -41,102 +41,49 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
   private final H2RouteCheck route = new H2RouteCheck();
   private final java.util.concurrent.atomic.AtomicLong hostGeneration = new java.util.concurrent.atomic.AtomicLong();
 
-  private volatile byte[] promotionBaseline;
-  // 成员退群会撤销旧视图许可，但同一任主在本地写锁内采集的指纹仍可用于重新核对。
-  private volatile long baselineGeneration;
-  private CatchUp catchUp;
+  private final java.util.concurrent.atomic.AtomicReference<CatchUp> catchUp = new java.util.concurrent.atomic.AtomicReference<>();
 
-  /** 只信本进程进入单库写入前的本库快照。重启、换主、重新双写均作废。 */
+  /** 任主变化使尚未开始的追平失效。保留原方法签名。 */
   public void hostChanged(boolean promoted) {
-    long generation;
-    synchronized (hostGeneration) {
-      hostGeneration.incrementAndGet();
-      generation = ++baselineGeneration;
-      if (!promoted) promotionBaseline = null;
-    }
-    // 3.6.x 旧主可能先交出角色、稍后才离开视图。此刻仅采本地基线，不向旧端发送恢复命令。
-    if (promoted && promotionBaseline == null && store.databases().size() == 2
-        && !locks.tryLocalSnapshot(() -> publishBaseline(generation, null, candidateBaseline())))
-      H2RouteCheck.warn(store.getLocalDatabase(), new java.util.concurrent.TimeoutException());
+    suspendHost();
   }
 
-  /** 普通备机停机时主机角色不变，在摘除原双写路由前保存同样的证据。 */
   public boolean removeReplica(String id) {
     return removeReplica(id, null);
   }
 
   public boolean removeReplica(String id, java.util.Set<?> expected) {
     D db = cluster.getDatabase(id);
-    java.util.function.BooleanSupplier remove = () -> expected == null ? cluster.getBalancer().remove(db)
+    return expected == null ? cluster.getBalancer().remove(db)
         : cluster.getBalancer().removeIfUnchanged(db, expected);
-    if (store.databases().size() != 2 || baselineBlocked() || state.getHealth() == null
-        || !state.getHealth().isHost() || usesLegacySync()) {
-      boolean changed = remove.getAsBoolean();
-      if (changed) H2RouteCheck.baseline(id, "skipped (role, isolation or recovery)");
-      return changed;
-    }
-    long generation = baselineGeneration;
-    java.util.concurrent.atomic.AtomicBoolean removed = new java.util.concurrent.atomic.AtomicBoolean();
-    if (locks.tryLocalSnapshot(() -> {
-      // 指纹必须在摘库之前采集，但仅成功的摘库可以把它变为追平依据。
-      // 等待本地写锁期间，健康观察可能已转入真正的恢复操作。
-      // 升主到实际摘库之间可能仍有双写。仅替换本次锁内看到的旧指纹。
-      byte[] previous = promotionBaseline;
-      byte[] candidate = !baselineBlocked() && cluster.getBalancer().contains(db) ? candidateBaseline() : null;
-      removed.set(remove.getAsBoolean());
-      if (removed.get()) {
-        publishBaseline(generation, previous, candidate);
-        H2RouteCheck.baseline(id, promotionBaseline == null ? "unavailable" : "available");
-      }
-    })) return removed.get();
-    // 调用方可能仍持读锁。不能无限等待锁升级，也不能从未收口的事务采信基线。
-    boolean changed = remove.getAsBoolean();
-    if (changed) H2RouteCheck.baseline(id, "skipped (snapshot lock unavailable)");
-    return changed;
   }
 
-  private boolean baselineBlocked() {
-    return stopped || route.isolated() || (operationLock.isLocked() && !observingPeer);
-  }
-
-  private byte[] candidateBaseline() {
-    if (store.databases().size() != 2 || !isLocalEligible()) return null;
-    try {
-      D local = cluster.getLocalDatabase();
-      if (!cluster.getBalancer().contains(local)) return null;
-      return H2RouteCheck.fingerprint(local, cluster.getDecoder());
-    } catch (java.sql.SQLException | RuntimeException failure) {
-      H2RouteCheck.warn(store.getLocalDatabase(), failure);
-      return null;
-    }
-  }
-
-  private void publishBaseline(long generation, byte[] previous, byte[] candidate) {
-    if (candidate == null) return;
-    synchronized (hostGeneration) {
-      if (generation == baselineGeneration && !stopped && promotionBaseline == previous)
-        promotionBaseline = candidate;
-    }
-  }
-
-  /** 双通道视图短暂不同步只撤销许可，不能用其间的单库新写刷新旧库基线。 */
   public void suspendHost() {
-    synchronized (hostGeneration) {
-      hostGeneration.incrementAndGet();
-      ++baselineGeneration;
-    }
+    hostGeneration.incrementAndGet();
   }
 
-
+  /** 只记录本轮核对时的备库内容，防止核对后、清库前出现新写入。 */
   private static final class CatchUp {
     final String view;
     final long generation;
-    final byte[] baseline;
-    CatchUp(String view, long generation, byte[] baseline) {
+    byte[] targetData;
+    java.sql.Connection sample;
+    CatchUp(String view, long generation) {
       this.view = view;
       this.generation = generation;
-      this.baseline = baseline;
     }
+    void close() {
+      if (sample != null) {
+        try { sample.close(); }
+        catch (java.sql.SQLException failure) { H2RouteCheck.warn("standby session close", failure); }
+      }
+    }
+  }
+
+  /** 自动激活被跳过或中断时释放未交给同步流程的采样连接。 */
+  public void discardAutomaticRestore() {
+    CatchUp unused = catchUp.getAndSet(null);
+    if (unused != null) unused.close();
   }
   private long nextCheck;
 
@@ -180,6 +127,7 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
   public void synchronize(String target, Work work, boolean automatic) throws Exception {
     operationLock.lockInterruptibly();
     Operation operation = null;
+    CatchUp proof = automatic ? catchUp.getAndSet(null) : null;
     try {
       if (stopped || !discovered || CURRENT.get() != null)
         throw new IOException("H2 recovery coordinator is not ready");
@@ -194,12 +142,13 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       }
       Reply targetReply = previous.databases.get(target);
       if (targetReply == null || !previous.databases.containsKey(store.getLocalDatabase())) throw new IOException("H2 source or target member is unavailable");
-      CatchUp proof = automatic ? catchUp : null;
-      catchUp = null;
       byte[] expected = null;
       if (store.databases().size() == 2) {
-        if (proof == null) proof = new CatchUp(observedView, hostGeneration.get(), null);
-        expected = requireDirection(target, targetReply, proof, latest.epoch);
+        if (proof == null) {
+          if (automatic) throw new IOException("Missing H2 automatic catch-up approval");
+          proof = new CatchUp(observedView, hostGeneration.get());
+        }
+        expected = requireDirection(target, targetReply, proof);
       }
       long epoch = Math.max(latest.epoch, targetReply.operationEpoch);
       if (epoch == Long.MAX_VALUE) throw new IOException("H2 recovery epoch exhausted");
@@ -210,14 +159,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       Reply prepared = participant.handle(H2RecoveryCommand.prepare(operation));
       if (prepared.status != Status.PREPARED) throw new IOException("Local H2 recovery prepare failed");
       Snapshot preparedAll = broadcast(H2RecoveryCommand.prepare(operation), previous, Status.PREPARED);
-      if (proof != null) {
-        requireCatchUp(proof);
-        if (expected.length != 0 && !java.util.Arrays.equals(expected, H2RouteCheck.fingerprint(cluster.getDatabase(target), cluster.getDecoder())))
-          throw new IOException("H2 target changed before protected restore");
-        if (proof.baseline == null && expected.length != 0 && !matchesResidue(targetReply, expected)
-            && !java.util.Arrays.equals(expected, H2RouteCheck.fingerprint(cluster.getLocalDatabase(), cluster.getDecoder())))
-          throw new IOException("H2 source changed before equal-data repair");
-      }
+      // HA 写锁挡不住 H2 直连。由接收端在数据库独占下复查，不能在此重新采样替换。
+      if (proof != null) requireCatchUp(proof);
       Session session = new Session(this, operation, preparedAll, proof, expected);
       CURRENT.set(session);
       work.run();
@@ -227,7 +170,6 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       broadcast(H2RecoveryCommand.apply(target, operation.targetIdentity, committed), preparedAll, Status.DECIDED);
       H2ActivationIntent.Snapshot completed = participant.allApplied(target, operation.epoch, operation.id);
       broadcast(H2RecoveryCommand.apply(target, operation.targetIdentity, completed), preparedAll, Status.DECIDED);
-      promotionBaseline = null;
       route.clear();
     } catch (Exception | Error failure) {
       if (operation != null) {
@@ -244,6 +186,7 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
     } finally {
       CURRENT.remove();
       operationLock.unlock();
+      if (proof != null) proof.close();
     }
   }
 
@@ -268,7 +211,7 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       if (view.equals(observedView) && nextCheck != 0 && now - nextCheck < 0) return;
       nextCheck = now + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
       if (!view.equals(observedView)) {
-        synchronized (hostGeneration) { hostGeneration.incrementAndGet(); }
+        hostGeneration.incrementAndGet();
         settled.clear();
         if (legacyView != null) discovered = false;
         legacyView = null;
@@ -350,7 +293,7 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
         && state.getHealth().isHost() && !isApplying(id);
   }
 
-  /** 自动任务仅在正常初装、已知失败重试或旧协议下继续原同步流程。 */
+  /** 双机按当前选主方向追平，旧协议仍走原流程。 */
   public boolean allowAutomaticRestore(String id) throws InterruptedException {
     return allowAutomaticRestore(id, System.nanoTime());
   }
@@ -360,16 +303,13 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
     if (!operationLock.tryLock()) return false;
     try {
       D db = cluster.getDatabase(id);
-      catchUp = null;
+      discardAutomaticRestore();
       String view = observedView;
       long generation = hostGeneration.get();
       if (!currentHost(view, generation)) {
         route.resetSamples();
         return false;
       }
-      byte[] observedBaseline = promotionBaseline;
-      java.util.Set<D> observedRoutes = cluster.getBalancer().getDatabases();
-      observingPeer = true;
       Member member = state.getMember(db.getIp());
       NodeHealth peer = member == null ? null : state.getHealth().getNodeHealth(member);
       boolean active = cluster.getBalancer().contains(db);
@@ -380,60 +320,46 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       boolean remote = peer.getLocalDatabaseActive();
       if (active && remote && peer.isRecoveryEligible() && isEligible(id) && !route.isolated()
           && H2RouteCheck.isStandby(peer)) {
-        // 旧的双活观察不能清除并发摘库刚发布的追平证据。
-        synchronized (hostGeneration) {
-          if (generation != hostGeneration.get() || promotionBaseline != observedBaseline
-              || cluster.getBalancer().getDatabases() != observedRoutes) return false;
-          promotionBaseline = null;
-          route.clear();
-        }
+        route.resetSamples();
         return false;
       }
-      observingPeer = false;
       H2ActivationIntent.Snapshot record = store.target(id).intent.snapshot();
-      if (active || remote || record.decision == H2ActivationIntent.Decision.COMMIT
+      boolean disputed = store.target(id).disputedEpoch == record.epoch;
+      if (active || remote || disputed || !peer.isRecoveryEligible() || record.decision == H2ActivationIntent.Decision.COMMIT
           || (record.epoch == 0 && store.target(store.getLocalDatabase()).intent.snapshot().epoch > 0)) {
         route.isolate();
         if (active) cluster.deactivate(db, state.getLocalStateManager());
       }
-      // ABORT 只能取消业务资格。重试仍须独立证明目标为空或仍匹配原基线。
+      // 上轮失败已收口后，当前主库可以重新同步未激活的备库。
       if (record.decision == H2ActivationIntent.Decision.ABORT) {
         route.isolate();
-        if (!record.finished || !record.allApplied || !store.getLocalDatabase().equals(record.ownerDatabase)
-            || remote || peer.getState() != net.sf.hajdbc.state.distributed.NodeState.ready) return false;
-        if (emptyTarget(db)) return currentHost(view, generation);
-        byte[] baseline = promotionBaseline;
-        byte[] remoteData = H2RouteCheck.fingerprint(db, cluster.getDecoder());
-        if (!java.util.Arrays.equals(baseline, remoteData)) {
-          Reply target = collect(id).databases.get(id);
-          return (matchesResidue(target, remoteData)
-              || java.util.Arrays.equals(remoteData, H2RouteCheck.fingerprint(cluster.getLocalDatabase(), cluster.getDecoder())))
-              && currentHost(view, generation);
-        }
-        if (!currentHost(view, generation)) return false;
-        catchUp = new CatchUp(view, generation, baseline);
-        return true;
+        if (!record.finished || !record.allApplied || remote
+            || peer.getState() != net.sf.hajdbc.state.distributed.NodeState.ready) return false;
+        catchUp.set(new CatchUp(view, generation));
+        return currentHost(view, generation);
       }
       if (!route.isolated()) {
         if (!record.finished || peer.getState() != net.sf.hajdbc.state.distributed.NodeState.ready) return false;
-        if (record.epoch != 0 || !peer.isRecoveryEligible()) return false;
-        // 首次建立的基线不证明目标为空。已有表时同样禁止凭主节点身份覆盖。
-        if (emptyTarget(db)) return currentHost(view, generation);
+        if (record.epoch != 0) return false;
+        if (!isEligible(id) || emptyTarget(db)) {
+          catchUp.set(new CatchUp(view, generation));
+          return currentHost(view, generation);
+        }
         route.isolate();
       }
-      if (!peer.isRecoveryEligible() || !isEligible(id) || !H2RouteCheck.isStandby(peer)) {
+      if (!H2RouteCheck.isStandby(peer)) {
         route.resetSamples();
         return false;
       }
       if (route.confirm(view, generation, member, record.epoch, remote, now)) {
-        verifyRoutes(db, member, view, generation);
-        return catchUp != null;
+        verifyRoutes(db, member, view, generation, remote);
+        return catchUp.get() != null;
       }
     } catch (IOException | java.sql.SQLException | RuntimeException failure) {
+      discardAutomaticRestore();
       route.resetSamples();
       H2RouteCheck.warn(id, failure);
     } finally {
-      observingPeer = false;
       operationLock.unlock();
     }
     return false;
@@ -441,7 +367,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
 
   private boolean currentHost(String view, long generation) {
     net.sf.hajdbc.state.health.ClusterHealth health = state.getHealth();
-    return generation == hostGeneration.get() && health != null && health.isHost() && view.equals(viewKey()) && isLocalEligible();
+    return generation == hostGeneration.get() && health != null && health.isHost()
+        && state.getDispatcher().getLocal().equals(health.getHost()) && view.equals(viewKey()) && isLocalEligible();
   }
 
   private boolean emptyTarget(D db) throws java.sql.SQLException {
@@ -450,8 +377,8 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
     }
   }
 
-  /** 管理激活与自动同步共用方向校验。DROP 记录早于 SQL，不能证明目标已空。 */
-  private byte[] requireDirection(String id, Reply target, CatchUp proof, long epoch) throws IOException, java.sql.SQLException {
+  /** 管理激活与自动同步共用方向校验，不要求目标匹配历史数据。 */
+  private byte[] requireDirection(String id, Reply target, CatchUp proof) throws IOException, java.sql.SQLException {
     D db = cluster.getDatabase(id);
     if (store.getLocalDatabase().equals(id) || usesLegacySync() || target.restoreStage == null
         || !target.localState.equals(state.getMember(db.getIp())))
@@ -461,40 +388,34 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
     if (peer == null || peer.getState() != net.sf.hajdbc.state.distributed.NodeState.ready
         || !Boolean.FALSE.equals(peer.getLocalDatabaseActive()) || cluster.getBalancer().contains(db))
       throw new IOException("H2 restore requires an inactive standby");
-    byte[] expected = proof.baseline;
-    if (expected == null) {
-      if (emptyTarget(db)) expected = new byte[0];
-      else {
-        // 修复未收口的历史决定时，只有两库内容相同才可在无升主基线时重新同步。
-        if (epoch == 0) throw new IOException("H2 target is not empty");
-        expected = H2RouteCheck.fingerprint(db, cluster.getDecoder());
-        if (!matchesResidue(target, expected)
-            && !java.util.Arrays.equals(expected, H2RouteCheck.fingerprint(cluster.getLocalDatabase(), cluster.getDecoder())))
-          throw new IOException("H2 target differs from the source");
-      }
+    if (proof.targetData == null) {
+      if (emptyTarget(db)) proof.targetData = new byte[0];
+      else sampleTarget(db, target, proof);
     }
     requireCatchUp(proof);
-    return expected;
+    return proof.targetData;
   }
 
-  /** 只允许原发起库修复同一已撤销导入，目标变化后不得再使用之前的证据。 */
-  private boolean matchesResidue(Reply target, byte[] data) {
-    return target != null && target.failedImport != null && !target.running && target.intent.allApplied
-        && target.intent.decision == H2ActivationIntent.Decision.ABORT && target.intent.epoch == target.operationEpoch
-        && store.getLocalDatabase().equals(target.intent.ownerDatabase)
-        && java.util.Base64.getEncoder().encodeToString(data).equals(target.failedImport);
+  /** 保持同一 H2 实例存活直到独占复查。老版本只能核对完整数据指纹。 */
+  private void sampleTarget(D db, Reply reply, CatchUp proof) throws java.sql.SQLException {
+    if (route.isolated() && reply.supportsStandbyMarker) {
+      proof.sample = db.connect(db.getConnectionSource(), db.decodePassword(cluster.getDecoder()));
+      proof.targetData = H2RouteCheck.standbyMarker(proof.sample, null);
+    } else {
+      proof.targetData = H2RouteCheck.fingerprint(db, cluster.getDecoder());
+    }
   }
 
   private void requireCatchUp(CatchUp proof) throws IOException {
-    if ((proof.baseline != null && promotionBaseline != proof.baseline) || !currentHost(proof.view, proof.generation)
-        || !cluster.getBalancer().contains(cluster.getLocalDatabase()))
-      throw new IOException("H2 catch-up lost its promotion baseline");
+    if (!currentHost(proof.view, proof.generation) || !cluster.getBalancer().contains(cluster.getLocalDatabase()))
+      throw new IOException("H2 catch-up lost its elected source");
   }
 
-  /** 已有数据的两库只做等值核验，任何失败均不执行 DROP 或恢复 SQL。 */
-  private void verifyRoutes(D db, Member member, String view, long generation) throws IOException, java.sql.SQLException, InterruptedException {
+  /** 已隔离且两端都摘除的备库只允许受保护恢复。对端仍活动时才比较内容以恢复路由。 */
+  private void verifyRoutes(D db, Member member, String view, long generation, boolean remoteActive) throws IOException, java.sql.SQLException, InterruptedException {
     java.util.concurrent.locks.Lock lock = cluster.getLockManager().writeLock(null);
     if (!lock.tryLock(1, java.util.concurrent.TimeUnit.SECONDS)) return;
+    long disputedEpoch;
     try {
       String id = db.getId();
       D local = cluster.getLocalDatabase();
@@ -503,40 +424,73 @@ public final class H2RecoveryCoordinator<Z, D extends Database<Z>> {
       Reply reply = snapshot.databases.get(id);
       if (reply == null || !member.equals(reply.localState) || snapshot.databases.size() != 2) return;
       H2ActivationIntent.Snapshot record = latest(snapshot);
+      boolean disputed = store.target(id).disputedEpoch == record.epoch;
+      // 主端重启可能丢失分歧标记。只有两端均摘除、上轮已收口的新接收端可重新恢复。
+      // 这里不授予读写资格，后续仍须通过新代次 PREPARE、独占复核及 COMMIT。
+      boolean restoreOnly = !remoteActive && reply.supportsStandbyMarker
+          && (record.decision == H2ActivationIntent.Decision.NONE
+              || (record.decision == H2ActivationIntent.Decision.COMMIT && reply.operationEpoch == record.epoch
+                  && reply.generation == record.restoredGeneration));
       for (Reply result : snapshot.responses.values()) {
-        if (result.running || !result.eligible || !result.intent.finished || result.intent.epoch != record.epoch
+        if (result.running || (!result.eligible && !disputed && !(restoreOnly && result == reply))
+            || !result.intent.finished || result.intent.epoch != record.epoch
             || result.intent.decision != record.decision || (record.epoch > 0 && !result.intent.allApplied)) return;
       }
-      byte[] remote = H2RouteCheck.fingerprint(db, cluster.getDecoder());
-      boolean equal = java.util.Arrays.equals(remote, H2RouteCheck.fingerprint(local, cluster.getDecoder()));
-      NodeHealth peer = state.getHealth().getNodeHealth(member);
-      requireViews(snapshot.stateView, snapshot.lockView);
-      if (!currentHost(view, generation) || !isEligible(id)
-          || !H2RouteCheck.isStandby(peer) || !peer.isRecoveryEligible() || peer.getLocalDatabaseActive() == null) return;
-      if (!equal) {
-        byte[] baseline = promotionBaseline;
-        if (peer.getLocalDatabaseActive() || peer.getState() != net.sf.hajdbc.state.distributed.NodeState.ready) return;
-        if (java.util.Arrays.equals(remote, baseline)) catchUp = new CatchUp(view, generation, baseline);
-        else route.reject(id);
+      if (!remoteActive) {
+        if (!route.isolated() || cluster.getBalancer().contains(db)) return;
+        NodeHealth standby = state.getHealth().getNodeHealth(member);
+        if (standby == null || (!restoreOnly && !disputed && !standby.isRecoveryEligible()) || !Boolean.FALSE.equals(standby.getLocalDatabaseActive())
+            || standby.getState() != net.sf.hajdbc.state.distributed.NodeState.ready) return;
+        requireViews(snapshot.stateView, snapshot.lockView);
+        CatchUp proof = new CatchUp(view, generation);
+        try {
+          sampleTarget(db, reply, proof);
+          requireCatchUp(proof);
+          catchUp.set(proof);
+        } finally {
+          if (catchUp.get() != proof) proof.close();
+        }
         return;
       }
-      try {
-        cluster.activate(db, state);
-        NodeHealth confirmed = state.getHealth().getNodeHealth(member);
-        if (currentHost(view, generation) && H2RouteCheck.isStandby(confirmed)
-            && confirmed.isRecoveryEligible() && Boolean.TRUE.equals(confirmed.getLocalDatabaseActive())
-            && cluster.getBalancer().contains(db)) {
-          promotionBaseline = null;
-          route.clear();
-        }
-      } finally {
-        // 对端可能已经激活而确认丢失。只有原主、原视图仍有效时才向两端撤销。
-        if (route.isolated()) cluster.deactivate(db, currentHost(view, generation) ? state : state.getLocalStateManager());
+      // 已确认提交分歧的备库只能重新恢复，不能凭指纹相同直接回到路由。
+      boolean equal = !disputed && java.util.Arrays.equals(H2RouteCheck.fingerprint(db, cluster.getDecoder()),
+          H2RouteCheck.fingerprint(local, cluster.getDecoder()));
+      NodeHealth peer = state.getHealth().getNodeHealth(member);
+      requireViews(snapshot.stateView, snapshot.lockView);
+      if (!currentHost(view, generation) || !cluster.getBalancer().contains(local) || cluster.getBalancer().contains(db)
+          || !H2RouteCheck.isStandby(peer) || !Boolean.TRUE.equals(peer.getLocalDatabaseActive())) return;
+      if (equal) {
+        if (isEligible(id) && peer.isRecoveryEligible()) rejoinEqualReplica(db, member, view, generation);
+        return;
+      }
+      if (!reply.supportsStandbyMarker) return;
+      synchronized (state) {
+        if (!currentHost(view, generation) || !excludeReplica(id, record.epoch)) return;
+        disputedEpoch = record.epoch;
       }
     } finally { lock.unlock(); }
+    // 锁外补发。接收端复核主库、路由和代次。不论是否回执，都等下一轮确认已摘除。
+    if (currentHost(view, generation) && member.equals(state.getMember(db.getIp()))) {
+      state.execute(new DeactivationCommand<Z, D>(new DatabaseEvent(db), store.getLocalDatabase(), disputedEpoch), member);
+    }
+  }
+
+  private void rejoinEqualReplica(D db, Member member, String view, long generation) {
+    try {
+      cluster.activate(db, state);
+      NodeHealth confirmed = state.getHealth().getNodeHealth(member);
+      if (currentHost(view, generation) && H2RouteCheck.isStandby(confirmed)
+          && confirmed.isRecoveryEligible() && Boolean.TRUE.equals(confirmed.getLocalDatabaseActive())
+          && cluster.getBalancer().contains(db)) {
+        route.clear();
+      }
+    } finally {
+      // 对端可能已经激活而确认丢失。只有原主、原视图仍有效时才向两端撤销。
+      if (route.isolated()) cluster.deactivate(db, currentHost(view, generation) ? state : state.getLocalStateManager());
+    }
   }
   public boolean isApplying(String database) { return !stopped && participant.isApplying(database); }
-  public void stop() throws IOException { stopped = true; discovered = false; participant.stop(); }
+  public void stop() throws IOException { stopped = true; discovered = false; discardAutomaticRestore(); participant.stop(); }
 
   private Snapshot reconcileTarget(String database) throws Exception {
     Snapshot snapshot = collect(database);

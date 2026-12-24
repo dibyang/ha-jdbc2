@@ -518,6 +518,52 @@ public class H2DbcpLab implements AutoCloseable {
             assertTrue(removals.get(0).contains("FailureDetectionTask"));
         }
     }
+    // 保留借出连接持有的物理语句，分别模拟仅驱逐会话、驱逐后 TCP 同时断开。
+    private void oldWriteAfterRestore(boolean breakTcp, boolean expectReconnect) throws Exception {
+        simulateElection = true;
+        // 本夹具不启动 JGroups，模拟双机分布式启动时设置的物理连接保护。
+        for (DriverDatabase database : db) database.setProtectedH2Pair(!BASELINE);
+        // 启动时用于初始化的连接归还后销毁，下一次借用使用双机成员视图。
+        pool.setMaxIdle(0);
+        try (Connection warm = pool.getConnection()) { assertTrue(warm.getAutoCommit()); }
+        pool.setMaxIdle(1);
+        int port = servers[1].getPort();
+        Connection previous;
+        try (Connection keeper = DriverManager.getConnection("jdbc:h2:mem:" + id + "1", "sa", "");
+             Statement gate = keeper.createStatement();
+             Connection loan = pool.getConnection();
+             PreparedStatement stale = physical()[1].prepareStatement("INSERT INTO LAB VALUES(100)")) {
+            previous = last();
+            admin[1].close();
+            gate.execute("SET EXCLUSIVE 1");
+            gate.execute("SET EXCLUSIVE 2");
+            gate.execute("DROP ALL OBJECTS");
+            gate.execute("CREATE TABLE LAB(ID INT PRIMARY KEY)");
+            gate.execute("SET EXCLUSIVE 0");
+            if (breakTcp) {
+                servers[1].stop();
+                servers[1] = Server.createTcpServer("-tcpPort", String.valueOf(port), "-ifNotExists").start();
+            }
+            boolean written = false;
+            try { written = stale.executeUpdate() == 1; }
+            catch (SQLException failure) { System.out.println("LAB stale write rejected " + failure.getErrorCode()); }
+            assertEquals(expectReconnect, written);
+            assertEquals(expectReconnect ? 1 : 0, query(keeper, "SELECT COUNT(*) FROM LAB"));
+            admin[1] = DriverManager.getConnection(db[1].getLocation(), "sa", "");
+        }
+        assertEquals(0, pool.getNumActive());
+        if (!expectReconnect) {
+            try (Connection next = pool.getConnection()) {
+                assertNotSame("pool returned stale logical connection", previous, last());
+                assertEquals(0, query(next, "SELECT COUNT(*) FROM LAB"));
+            }
+            assertEquals(0, pool.getNumActive());
+            assertEquals("0:0", rows());
+        }
+        System.out.println("LAB reconnect tcpBreak=" + breakTcp + " staleWrite=" + expectReconnect
+            + " rows=" + rows() + " active=" + pool.getNumActive());
+    }
+
     @Override public void close() throws Exception {
         try { pool.close(); }
         finally {
@@ -530,6 +576,17 @@ public class H2DbcpLab implements AutoCloseable {
     }
     public static void main(String[] args) throws Exception {
         System.out.println("LAB baselineExpectations="+BASELINE);
+        if (Boolean.getBoolean("lab.reconnect")) {
+            for (boolean tcp : new boolean[]{false, true}) try (H2DbcpLab lab = new H2DbcpLab() {
+                @Override void configureLab(DriverDatabaseClusterConfiguration cfg) {
+                    db[1].setLocation(db[1].getLocation() + ";AUTO_RECONNECT=TRUE");
+                }
+            }) {
+                lab.start(false);
+                lab.oldWriteAfterRestore(tcp, BASELINE && tcp);
+            }
+            return;
+        }
         for(Class<?> type:new Class<?>[]{BasicDataSource.class,org.apache.commons.pool2.ObjectPool.class,
                 Server.class,Driver.class}) System.out.println("LAB class "+type.getProtectionDomain().getCodeSource().getLocation());
         try(H2DbcpLab lab=new H2DbcpLab()) {

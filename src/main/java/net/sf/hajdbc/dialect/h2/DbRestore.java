@@ -72,15 +72,16 @@ public class DbRestore {
           connection.setAutoCommit(false);
           stage = Stage.EXCLUSIVE; progress.before(stage);
           // 客户端重启不能证明服务端 SQL 已退出；由同一数据库会话持有物理互斥。
-          // 模式 1 不驱逐既有连接，关闭本连接自动释放，失败绝不能跳过独占直接 DROP。
+          // 模式 1 保留采样连接。受保护双机恢复在备份后才升级独占并驱逐旧连接。
           statTarget.execute("SET EXCLUSIVE 1");
-          progress.verifyTarget(connection);
+          progress.verifyTarget(connection, false);
           stage = Stage.BACKUP; progress.before(stage);
           String bakPath = getBakPath(database.getLocation());
           //更改为数据库sql文件
           statTarget.execute("SCRIPT TO  '" + bakPath.replace("'", "''") + "'");
           progress.backupCreated(bakPath);
           logger.log(Level.INFO, "H2 backup old data use time {0} to {1}", stopWatch.toString(), bakPath);
+          progress.verifyTarget(connection, true);
           stage = Stage.DROP; progress.before(stage);
           statTarget.execute("DROP ALL OBJECTS");
           stage = Stage.IMPORT; progress.before(stage);
@@ -152,7 +153,7 @@ public class DbRestore {
   @FunctionalInterface interface Progress {
     void before(Stage stage) throws java.io.IOException;
     default void backupCreated(String path) throws java.io.IOException { }
-    default void verifyTarget(Connection connection) throws java.sql.SQLException { }
+    default void verifyTarget(Connection connection, boolean afterBackup) throws java.sql.SQLException { }
     default void importFailed(Connection connection) throws Exception { }
   }
   /** 本机保留原始根因；远端回包只发送阶段，不把任意异常对象作为协议字段。 */

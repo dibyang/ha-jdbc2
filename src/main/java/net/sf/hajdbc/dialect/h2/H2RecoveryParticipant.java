@@ -15,6 +15,8 @@ import net.sf.hajdbc.distributed.MembershipSnapshot;
 import net.sf.hajdbc.lock.distributed.DistributedLockManager;
 import net.sf.hajdbc.lock.distributed.RestoreLockDescriptor;
 import net.sf.hajdbc.state.distributed.DistributedStateManager;
+import net.sf.hajdbc.state.distributed.NodeState;
+import net.sf.hajdbc.state.health.ClusterHealth;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand.Operation;
 import net.sf.hajdbc.state.sync.H2RecoveryCommand.Reply;
@@ -34,6 +36,7 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
   private final Map<String, Session> sessions = new HashMap<>();
   private final ThreadLocal<String> applying = new ThreadLocal<>();
   private volatile boolean stopped;
+  private volatile boolean preparingLocal;
 
   public H2RecoveryParticipant(H2RecoveryStore store, DistributedStateManager<Z, D> state,
       DistributedLockManager locks, String localDatabase) {
@@ -113,14 +116,56 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
     requireViews(operation);
     if (target.journal.isRunning()) throw new IOException("Previous H2 restore is physically running");
     store.pruneInputs(operation.target);
-    session.fence = locks.prepareRestoreLock(new RestoreLockDescriptor(operation.ownerLock, operation.target,
-        operation.epoch, operation.id), target.intent, operation.owner(), operation.ownerDatabase,
-        operation.membership(), "", operation.participants(), operation.databases);
+    boolean localPair = localPair(operation.target);
+    if (localPair) reserveStandby(operation);
+    try {
+      session.fence = locks.prepareRestoreLock(new RestoreLockDescriptor(operation.ownerLock, operation.target,
+          operation.epoch, operation.id), target.intent, operation.owner(), operation.ownerDatabase,
+          operation.membership(), "", operation.participants(), operation.databases);
+    } finally {
+      if (localPair) preparingLocal = false;
+    }
     if (session.operation == null || session.operation.epoch != operation.epoch || !session.operation.id.equals(operation.id)) {
       cluster.deactivate(cluster.getDatabase(operation.target), state.getLocalStateManager());
       if (localDatabase.equals(operation.target)) target.journal.openSession(operation.epoch, operation.id);
       session.operation = operation;
     }
+  }
+
+  private boolean localPair(String database) {
+    return localDatabase.equals(database) && store.databases().size() == 2;
+  }
+
+  /** 与 host() 和 setState() 同锁发布临时隔离，等待写锁和持久化时不占用角色锁。
+   * 同一目标由 target 监视器串行化。发现历史决定时也不能用迟到的 ABORT 摘除新主。 */
+  private void reserveStandby(Operation operation) throws IOException {
+    boolean confirmed = operation != null && confirmMissingHost(operation);
+    synchronized (state) {
+      ClusterHealth health = state.getHealth();
+      if (health != null && (health.isHost() || state.getDispatcher().getLocal().equals(health.getHost())))
+        throw new IOException("H2 recovery cannot replace the elected host");
+      if (operation != null) requireStandby(operation, confirmed);
+      preparingLocal = true;
+    }
+  }
+
+  /** 带失败记录重启时本机跳过选举，可能没有收到主机通知。仅此时向当前视图的发起者复核。 */
+  private boolean confirmMissingHost(Operation operation) {
+    ClusterHealth health = state.getHealth();
+    if (health == null || health.getHost() != null || store.isEligible(localDatabase)) return false;
+    net.sf.hajdbc.state.health.NodeHealth source = health.getNodeHealth(operation.ownerState);
+    return source != null && source.getState() == NodeState.host && source.isRecoveryEligible()
+        && Boolean.TRUE.equals(source.getLocalDatabaseActive());
+  }
+
+  private void requireStandby(Operation operation, boolean confirmed) throws IOException {
+    ClusterHealth health = state.getHealth();
+    Member elected = health == null ? null : health.getHost();
+    D database = cluster.getDatabase(localDatabase);
+    if (health == null || health.getState() != NodeState.ready
+        || (elected == null ? !confirmed : !operation.ownerState.equals(elected))
+        || database.isActive() || cluster.getBalancer().contains(database))
+      throw new IOException("H2 recovery requires the elected source and an inactive local standby");
   }
 
   private Reply restore(H2RecoveryCommand command, H2RecoveryStore.Target target) throws Exception {
@@ -150,8 +195,20 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
       Path script = extractInput(input);
       DbRestore.Result result = new DbRestore(target.journal.getPinnedBackup()).restoreDetailed(cluster.getDatabase(command.target), cluster.getDecoder(),
           script.toFile(), true, new DbRestore.Progress() {
-            public void verifyTarget(java.sql.Connection connection) throws java.sql.SQLException {
+            public void verifyTarget(java.sql.Connection connection, boolean afterBackup) throws java.sql.SQLException {
               byte[] baseline = command.targetBaseline();
+              boolean disconnect = afterBackup && localPair(operation.target);
+              if (baseline != null && baseline.length == H2RouteCheck.MARKER_SIZE) {
+                if (!java.util.Arrays.equals(baseline, H2RouteCheck.standbyMarker(connection, baseline, disconnect)))
+                  throw new java.sql.SQLException("H2 target changed before exclusive restore");
+                return;
+              }
+              try (java.sql.Statement check = connection.createStatement()) {
+                H2RouteCheck.requireQuietStandby(check);
+                if (disconnect) H2RouteCheck.disconnectStandbySessions(check);
+              }
+              // 兼容旧发起端，不重复执行全库 SCRIPT。
+              if (afterBackup && baseline != null && baseline.length != 0) return;
               if (baseline != null && (baseline.length == 0 ? H2RestoreDatabaseChecks.hasUserTables(connection)
                   : !java.util.Arrays.equals(baseline, H2RouteCheck.fingerprint(connection))))
                 throw new java.sql.SQLException("H2 target changed before exclusive restore");
@@ -164,8 +221,11 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
               }
             }
             public void before(DbRestore.Stage stage) throws IOException {
+              boolean dropping = stage == DbRestore.Stage.DROP && localPair(operation.target);
+              boolean confirmed = dropping && confirmMissingHost(operation);
               synchronized (target) {
                 requireLive(operation, target, session);
+                if (dropping) requireStandby(operation, confirmed);
                 target.journal.progress(ticket, stage.name());
               }
             }
@@ -296,7 +356,9 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
     session.operation = null;
   }
 
-  public boolean isEligible(String database) { return !stopped && store.isEligible(database); }
+  public boolean isEligible(String database) {
+    return !stopped && !(preparingLocal && localDatabase.equals(database)) && store.isEligible(database);
+  }
   /** 仅决定落盘且写保护尚持有时，允许本机受控激活回调通过公共激活门禁。 */
   public boolean isApplying(String database) { return !stopped && database.equals(applying.get()); }
 
@@ -317,9 +379,15 @@ public final class H2RecoveryParticipant<Z, D extends Database<Z>> implements H2
       }
       if (!local.finished || target.journal.isRunning()) throw new IOException("Local H2 recovery is still unresolved");
       Session session = sessions.get(database);
-      session.fence = locks.prepareRestoreLock(new RestoreLockDescriptor(locks.getLocalMember(), database,
-          discovered.epoch, discovered.operation), target.intent, discovered.owner, discovered.ownerDatabase,
+      boolean localPair = localPair(database);
+      if (localPair) reserveStandby(null);
+      try {
+        session.fence = locks.prepareRestoreLock(new RestoreLockDescriptor(locks.getLocalMember(), database,
+            discovered.epoch, discovered.operation), target.intent, discovered.owner, discovered.ownerDatabase,
             discovered.membership, discovered.digest, discovered.participants, discovered.databases);
+      } finally {
+        if (localPair) preparingLocal = false;
+      }
       session.operation = null;
     }
   }

@@ -57,6 +57,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
    * 节点是否需要更新token，true：需要，false：不需要
    */
   private final AtomicBoolean nodeUpdated = new AtomicBoolean(false);
+  private final AtomicBoolean updatingToken = new AtomicBoolean();
   //private volatile boolean unattended = true;
   private final ExecutorService executorService;
 
@@ -64,6 +65,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   private volatile long offsetTime = 0;
   //准备选主
   private volatile boolean readyElect = false;
+  private volatile boolean coldElectionConflict;
   private volatile Member host = null;
   private FileWatchDog fileWatchDog;
   private final CachedNetworkInterfaceResolver networkInterfaceResolver;
@@ -154,9 +156,10 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
       if (local != null) health.setLocalDatabaseActive(local.isActive() && cluster.getBalancer().contains(local));
     }
     health.setState(state);
-    health.setLastOnlyHost(arbiter.getLocalTokenStore().isOnlyHost());
-    health.setLocal(arbiter.getLocalTokenStore().getToken());
-    health.setArbiter(arbiter.getArbiter().getToken());
+    TokenStore.Snapshot progress = arbiter.getLocalTokenStore().current();
+    health.setLastOnlyHost(progress != null && progress.onlyHost);
+    health.setLocal(progress == null ? -1L : progress.token);
+    health.setArbiter(cluster.getNodeCount() == 2 ? arbiter.sharedToken() : arbiter.getArbiter().getToken());
     Set databases = stateManager.getActiveDatabases();
     health.getActiveDBs().retainAll(databases);
     health.getActiveDBs().addAll(databases);
@@ -229,7 +232,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
         }
       }
       synchronized (stateManager) {
-        // 基线采集期间可能已有新的选主通知，不能用迟到的结果发布本机升主。
+        // 角色切换期间可能已有新的选主通知，不能用迟到的结果发布本机升主。
         if (state == NodeState.host && recovery != null
             && (!stateManager.getLocal().equals(host) || !recovery.isLocalEligible())) return;
         this.state = state;
@@ -251,7 +254,8 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   @Override
   public void updateToken(long token) {
     if (canWrite()) {
-      arbiter.update(token);
+      if (getMinNodeCount() == 2) arbiter.getLocalTokenStore().update(token);
+      else arbiter.update(token);
     }
   }
 
@@ -303,22 +307,22 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
    * start elect host node.
    */
   private synchronized void elect() throws InterruptedException, StartFailException {
-    if (!recoveryEligible()) return;
+    if (scheduledService.isShutdown() || !recoveryEligible()) return;
     //准备开始选主
     this.readyElect = true;
     Lock lock = stateManager.getDatabaseCluster().getLockManager().onlyLock(HOST_ELECT);
     lock.lockInterruptibly();
     try {
       //如果有别的节点完成选主了的话直接跳过，否者继续选主
-      if (readyElect) {
+      if (readyElect && !scheduledService.isShutdown()) {
         logger.info("host elect begin. force mode is {}",isForceMode());
         StopWatch stopWatch = StopWatch.createStarted();
         long waitTime = 1;
         long beginElectTime = System.nanoTime();
         Entry<Member, NodeHealth> host = doElect(beginElectTime);
-        while (host == null) {
+        while (host == null && !scheduledService.isShutdown()) {
           host = doElect(beginElectTime);
-          if (host == null) {
+          if (host == null && !scheduledService.isShutdown()) {
             long costTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beginElectTime);
             if(costTime>getMaxElectTime()&&!isForceMode()){
               break;
@@ -335,6 +339,8 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
             break;
           }
         }
+        // shutdown 不会中断正在退避的健康轮。停止后只释放选举锁，不再发布结果。
+        if (scheduledService.isShutdown()) return;
         if (host != null) {
           logger.info("host elect:{}. cost time:{}", host.getKey(), stopWatch.toString());
 
@@ -360,8 +366,17 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
 
   }
 
+  // 选举锁的等待者也可能先超时、重建集群，再单独发起选举。
+  void recordColdConflict() {
+    if (host != null || state == NodeState.host || state == NodeState.backup) return;
+    coldElectionConflict = true;
+    arbiter.getLocalTokenStore().setConflict(true);
+  }
+
   private Entry<Member, NodeHealth> doElect(long beginElectTime) {
     Map<Member, NodeHealth> all = stateManager.executeAll(healthCommand);
+    // 通道关闭时可能返回 null，启动超时前发出的请求也可能在停止后才返回。
+    if (all == null || scheduledService.isShutdown()) return null;
 
     //delete invalid data.
     removeInvalidReceive(all);
@@ -374,22 +389,54 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
       if (host != null) {
         logger.info("elect host by host state. host={}", host);
       } else {
-        //没有找到主再次进行选主
-        int liveNodeCount = getLiveNodeCount();
-        //活跃的多,但是返回的少,就下次在进行选举
-        if (liveNodeCount > 0 && liveNodeCount != all.size()) {
-          logger.info("some nodes are not responding. live node count [{}], all size [{}]", liveNodeCount, all.size());
-          return null;
-        }
         //not find host node. find backup node
         host = findNodeByState(all, NodeState.backup);
         if (host != null) {
+          if (!liveNodesMatch(all.size())) return null;
           logger.info("elect host by backup state. host={}", host);
         } else {
-          //8s内不单节点选主
-          if (costTime < 8000) {
-            return null;
+          // 等待期内先记住已经看到的双机冲突，防止视图缩小后只剩低进度单主。
+          Entry<Member, NodeHealth> preferred = null;
+          if (getMinNodeCount() == 2) {
+            boolean force = isForceMode() && costTime > getMaxElectTime() + getForceElectTime();
+            boolean unresolved = !force && (coldElectionConflict || arbiter.getLocalTokenStore().hasConflict());
+            if (all.size() < 2 && unresolved) return null;
+            // 双方都在时，不让单侧读到的旧仲裁值盖过另一端已知的更高进度。
+            for (NodeHealth health : all.values()) {
+              if (health.isRecoveryEligible() && health.getLocal() < 0) return null;
+              // 共享进度已经否定旧单主。即使下一轮挂载暂失，也不能再用旧标记抢主。
+              if (!force && all.size() == 1 && health.getLocalDatabaseActive() != null
+                  && health.isRecoveryEligible() && health.getArbiter() > health.getLocal()) {
+                recordColdConflict();
+                logger.warn("H2 cold election deferred: shared token exceeds local progress");
+                return null;
+              }
+            }
+            if (all.size() == 2) {
+              Iterator<NodeHealth> candidates = all.values().iterator();
+              NodeHealth first = candidates.next(), second = candidates.next();
+              if (unresolved && first.getLocalDatabaseActive() != null && second.getLocalDatabaseActive() != null
+                  && (!first.isRecoveryEligible() || !second.isRecoveryEligible())) return null;
+              // 旧成员没有本库活动字段，混跑仍按原有仲裁、上次单主、token 顺序。
+              if (first.getLocalDatabaseActive() != null && second.getLocalDatabaseActive() != null
+                  && first.isRecoveryEligible() && second.isRecoveryEligible()) {
+                Entry<Member, NodeHealth> sole = findNodeByLastOnlyHost(all);
+                Entry<Member, NodeHealth> highest = findNodeByToken(all);
+                boolean conflict = (first.isLastOnlyHost() && second.isLastOnlyHost())
+                    || (sole != null && sole.getValue().getLocal() < highest.getValue().getLocal());
+                if (conflict && !force) {
+                  recordColdConflict();
+                  stateManager.executeAll(new NodeHealthCommand(true), stateManager.getLocal());
+                  logger.warn("H2 cold election deferred: conflicting token or sole host evidence");
+                  return null;
+                }
+                // 进度相同、仅一方曾单独服务时，不依赖回包顺序。
+                preferred = first.getLocal() != second.getLocal() ? highest : sole;
+              }
+            }
           }
+          if (costTime < 8000 || !liveNodesMatch(all.size())) return null;
+          if (preferred != null) return preferred;
           //not find backup node. find by valid local node
           host = findNodeByValidLocal(all);
           if (host != null) {
@@ -435,6 +482,14 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
     return host;
 
+  }
+
+  /** TCP 探测只决定本轮能否选主，不否定已经收到的冲突证据。 */
+  private boolean liveNodesMatch(int replies) {
+    int live = getLiveNodeCount();
+    if (live == 0 || live == replies) return true;
+    logger.info("some nodes are not responding. live node count [{}], all size [{}]", live, replies);
+    return false;
   }
 
   private int getLiveNodeCount() {
@@ -510,7 +565,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     boolean sameHost;
     boolean eligible;
     // 与 removeH2Replica 同锁。先发布的隔离否决升主，先发布的新主使旧主的摘库请求失效。
-    // 基线采集、激活及角色回调留在锁外。
+    // 激活及角色回调留在锁外。
     synchronized (stateManager) {
       eligible = recovery == null || host == null || (local ? recovery.isLocalEligible()
           : database != null && recovery.isEligible(database.getId()));
@@ -520,6 +575,10 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
     if (!eligible) { this.readyElect = false; setState(NodeState.ready); return; }
     if (host != null) {
+      if (getMinNodeCount() == 2 && (coldElectionConflict || arbiter.getLocalTokenStore().hasConflict())) {
+        arbiter.getLocalTokenStore().setConflict(false);
+        coldElectionConflict = false;
+      }
       if (local) {
         if (!state.equals(NodeState.host)) {
           setState(NodeState.host);
@@ -789,15 +848,17 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
         arbiter.getLocalTokenStore().setOnlyHost((stateManager.getActiveDatabases().size() < 2));
         DatabasesEvent event2 = new DatabasesEvent(stateManager.getActiveDatabases());
         sendHeartbeat();
-        if (!executorService.isShutdown()) {
+        if (!executorService.isShutdown() && updatingToken.compareAndSet(false, true)) {
           try {
             executorService.submit(new Runnable() {
               @Override
               public void run() {
-                updateNewToken();
+                try { updateNewToken(); }
+                finally { updatingToken.set(false); }
               }
             });
           } catch (RejectedExecutionException e) {
+            updatingToken.set(false);
             logger.debug("cluster health executor has been stopped.", e);
           }
         }
@@ -809,7 +870,9 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
 
     DatabaseCluster databaseCluster = stateManager.getDatabaseCluster();
     if (NodeState.backup.equals(state) || NodeState.ready.equals(state)) {
-      arbiter.getLocalTokenStore().setOnlyHost(false);
+      // 恢复发现可能先把两端都置为 ready。尚未选出主机时不能改写上次单主证据。
+      if (state == NodeState.backup || host != null || getMinNodeCount() != 2)
+        arbiter.getLocalTokenStore().setOnlyHost(false);
       if (NodeState.backup.equals(state)) {
         if (isNeedDown()) {
           downNode();
@@ -870,14 +933,31 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   }
 
   private void updateNewToken() {
+    if (!isHost()) return;
+    boolean pair = getMinNodeCount() == 2;
     if (nodeUpdated.compareAndSet(true, false)) {
-      long newToken = arbiter.getLocalTokenStore().getToken() + 1;
+      TokenStore.Snapshot local = arbiter.getLocalTokenStore().current();
+      if (local == null || local.token == Long.MAX_VALUE || !isHost()) {
+        nodeUpdated.set(true);
+        return;
+      }
+      long newToken = local.token + 1;
       if (isTrace()) {
         logger.info("update newToken=" + newToken);
       }
       updateTokenCommand.setToken(newToken);
-      stateManager.executeAll(updateTokenCommand);
+      if (pair) {
+        // 本地落盘失败时不向对端发布更高进度，保留下一轮重试。
+        if (!arbiter.updateShared(newToken)) {
+          nodeUpdated.set(true);
+          return;
+        }
+        if (isHost()) stateManager.executeAll(updateTokenCommand, stateManager.getLocal());
+      } else {
+        stateManager.executeAll(updateTokenCommand);
+      }
     }
+    if (pair) arbiter.retryShared(this::isHost);
   }
 
   /**
