@@ -20,6 +20,13 @@ public class TokenStore {
 
   protected volatile Path path;
   private boolean local;
+  private final Object publishLock = new Object();
+  private boolean retired;
+
+  // shutdown 不会等待超时的文件任务。只在最后的原子替换处与停止互斥。
+  void retire() {
+    synchronized (publishLock) { retired = true; }
+  }
   private volatile Snapshot last = new Snapshot(0, false);
 
   static final class Snapshot {
@@ -97,7 +104,10 @@ public class TokenStore {
         Path temp = Files.createTempFile(file.toAbsolutePath().getParent(), ".ha-token-", ".tmp");
         try {
           Files.write(temp, updated.bytes());
-          Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+          synchronized (publishLock) {
+            if (retired || Thread.currentThread().isInterrupted()) return null;
+            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+          }
         } finally {
           Files.deleteIfExists(temp);
         }
@@ -117,6 +127,12 @@ public class TokenStore {
 
   public void setOnlyHost(boolean onlyHost) {
     timeoutUtil.call(() -> change(null, onlyHost, false));
+  }
+
+  /** 升主前必须确认原子替换成功，超时或文件不可读时不能发布主角色。 */
+  boolean confirmOnlyHost() {
+    Snapshot saved = timeoutUtil.call(() -> change(null, true, false));
+    return saved != null && saved.onlyHost;
   }
 
   public void update(long token) {

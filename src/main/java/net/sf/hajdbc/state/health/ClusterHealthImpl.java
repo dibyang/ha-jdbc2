@@ -66,6 +66,8 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   //准备选主
   private volatile boolean readyElect = false;
   private volatile boolean coldElectionConflict;
+  // 只串行本机升主落盘和上一轮备机清标记，不占用分布式状态管理器的监视器。
+  private final Object soleHostLock = new Object();
   private volatile Member host = null;
   private FileWatchDog fileWatchDog;
   private final CachedNetworkInterfaceResolver networkInterfaceResolver;
@@ -143,6 +145,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
   @Override
   public void stop() {
     scheduledService.shutdown();
+    arbiter.getLocalTokenStore().retire();
     executorService.shutdown();
   }
 
@@ -577,6 +580,13 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     }
     if (!eligible) { this.readyElect = false; setState(NodeState.ready); return; }
     if (host != null) {
+      if (local && !isHost() && getMinNodeCount() == 2 && !confirmPromotion(host)) {
+        synchronized (stateManager) {
+          if (!isHost() && host.equals(this.host)) this.host = null;
+        }
+        readyElect = false;
+        return;
+      }
       if (getMinNodeCount() == 2 && (coldElectionConflict || arbiter.getLocalTokenStore().hasConflict())) {
         arbiter.getLocalTokenStore().setConflict(false);
         coldElectionConflict = false;
@@ -622,6 +632,45 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     Database database = databaseCluster.getLocalDatabase();
     if (!database.isActive()&&!database.isSyncing()) {
       databaseCluster.activate(database, stateManager);
+    }
+  }
+
+  /** 对端退群可能早于摘库。即使活动列表仍有两库，也不能先通知业务接管。 */
+  private boolean isSoleHost() {
+    return stateManager.getActiveDatabases().size() < 2
+        || (getMinNodeCount() == 2 && stateManager.getMembers().size() < 2);
+  }
+
+  // 活动库记录可能滞后，升主和后续刷新都以锁内的实际路由补充判断。
+  private boolean missingPeerRoute() {
+    return getMinNodeCount() == 2 && stateManager.getDatabaseCluster().getBalancer().size() < 2;
+  }
+
+  private boolean confirmPromotion(Member candidate) {
+    boolean sole = state == NodeState.backup || isSoleHost();
+    synchronized (soleHostLock) {
+      if (scheduledService.isShutdown() || !candidate.equals(host)) return false;
+      if ((!sole && !missingPeerRoute()) || arbiter.getLocalTokenStore().confirmOnlyHost()) return true;
+      logger.warn("Deferring host promotion: cannot persist local sole-host marker for {}", candidate);
+      return false;
+    }
+  }
+
+  /** 原主摘除备库时没有角色切换。先留重启证据，再发布单库路由。 */
+  public boolean removeStandby(java.util.function.BooleanSupplier remove) {
+    synchronized (soleHostLock) {
+      if (isHost() && !arbiter.getLocalTokenStore().confirmOnlyHost()) {
+        logger.warn("Cannot persist local sole-host marker before standby removal; health check will retry");
+      }
+      return remove.getAsBoolean();
+    }
+  }
+
+  private void refreshSoleHost() {
+    boolean sole = isSoleHost();
+    synchronized (soleHostLock) {
+      if (!isHost() || scheduledService.isShutdown()) return;
+      arbiter.getLocalTokenStore().setOnlyHost(sole || missingPeerRoute());
     }
   }
 
@@ -853,7 +902,7 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
         downNode();
       } else {
         activeHostDb();
-        arbiter.getLocalTokenStore().setOnlyHost((stateManager.getActiveDatabases().size() < 2));
+        refreshSoleHost();
         DatabasesEvent event2 = new DatabasesEvent(stateManager.getActiveDatabases());
         sendHeartbeat();
         if (!executorService.isShutdown() && updatingToken.compareAndSet(false, true)) {
@@ -879,8 +928,13 @@ public class ClusterHealthImpl implements Runnable, ClusterHealth, DatabaseClust
     DatabaseCluster databaseCluster = stateManager.getDatabaseCluster();
     if (NodeState.backup.equals(state) || NodeState.ready.equals(state)) {
       // 恢复发现可能先把两端都置为 ready。尚未选出主机时不能改写上次单主证据。
-      if (state == NodeState.backup || host != null || getMinNodeCount() != 2)
-        arbiter.getLocalTokenStore().setOnlyHost(false);
+      Member local = stateManager.getLocal();
+      synchronized (soleHostLock) {
+        if (scheduledService.isShutdown()) return;
+        if (!isHost() && (local == null || !local.equals(host))
+            && (state == NodeState.backup || host != null || getMinNodeCount() != 2))
+          arbiter.getLocalTokenStore().setOnlyHost(false);
+      }
       if (NodeState.backup.equals(state)) {
         if (isNeedDown()) {
           downNode();

@@ -514,8 +514,9 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 		}
 		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = database.isLocal() || !this.balancer.contains(database)
 				? null : net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-		boolean removed = recovery != null ? recovery.removeReplica(database.getId(), expected)
-				: expected == null ? this.balancer.remove(database) : this.balancer.removeIfUnchanged(database, expected);
+		boolean removed = removeWithMarker(database, expected, () -> recovery != null
+				? recovery.removeReplica(database.getId(), expected)
+				: expected == null ? this.balancer.remove(database) : this.balancer.removeIfUnchanged(database, expected));
 		
 		if (removed)
 		{
@@ -589,19 +590,39 @@ public class DatabaseClusterImpl<Z, D extends Database<Z>> implements DatabaseCl
 	{
 		ClusterHealth health = getClusterHealth();
 		net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator<?, ?> recovery = net.sf.hajdbc.dialect.h2.H2RecoveryCoordinator.get(this);
-		synchronized (getDistributedManager())
-		{
-			if (!elected.equals(health.getHost()) || localHost != health.isHost() || balancer.getDatabases() != expected) return false;
-			try
+		if (!elected.equals(health.getHost()) || localHost != health.isHost()) return false;
+		// 拒绝迟到的旧代摘库，不能让无效请求先写单主标记。实际摘库时再核对。
+		if (epoch < 0 && recovery != null && !recovery.usesLegacySync()) return false;
+		try {
+			if (epoch >= 0 && (recovery == null || recovery.replicaEpoch(replica.getId()) != epoch)) return false;
+		} catch (java.io.IOException e) { throw new IllegalStateException(e); }
+		return removeWithMarker(replica, expected, () -> {
+			synchronized (getDistributedManager())
 			{
-				if (epoch < 0 && recovery != null && !recovery.usesLegacySync()) return false;
-				if (epoch >= 0 && (recovery == null || !recovery.excludeReplica(replica.getId(), epoch))) return false;
+				if (!elected.equals(health.getHost()) || localHost != health.isHost() || balancer.getDatabases() != expected) return false;
+				try
+				{
+					if (epoch < 0 && recovery != null && !recovery.usesLegacySync()) return false;
+					if (epoch >= 0 && !recovery.excludeReplica(replica.getId(), epoch)) return false;
+				}
+				catch (java.io.IOException e) { throw new IllegalStateException(e); }
+				if (!balancer.removeIfUnchanged(replica, expected)) return false;
+				replica.setActive(false);
+				return true;
 			}
-			catch (java.io.IOException e) { throw new IllegalStateException(e); }
-			if (!balancer.removeIfUnchanged(replica, expected)) return false;
-			replica.setActive(false);
-			return true;
+		});
+	}
+
+	private boolean removeWithMarker(D db, Set<?> expected, java.util.function.BooleanSupplier remove)
+	{
+		if (protectedH2Pair && !db.isLocal() && getClusterHealth() instanceof net.sf.hajdbc.state.health.ClusterHealthImpl)
+		{
+			Set<D> routes = balancer.getDatabases();
+			if (expected != null && expected != routes) return false;
+			if (routes.size() == 2 && routes.contains(db))
+				return ((net.sf.hajdbc.state.health.ClusterHealthImpl) getClusterHealth()).removeStandby(remove);
 		}
+		return remove.getAsBoolean();
 	}
 
 	private void notifyDeactivated(D database, StateManager manager, boolean offline)

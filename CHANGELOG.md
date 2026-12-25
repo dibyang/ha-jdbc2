@@ -3,6 +3,12 @@
 本文件记录 HA-JDBC2 的主要版本变化。发布说明同时保存在
 [`src/main/resources/release-note.md`](src/main/resources/release-note.md)。
 
+## [3.7.5] - 待发布
+
+- 双机 H2 冷启动时核对共享仲裁、单主身份与进度。升主及原主摘除备库时保护单主标记，防止已停止的健康任务覆盖新记录。
+- 按已选主库追平未激活的备库，避免重复全量同步。为 RESTORE 单独设置超时，并协调启动等待与恢复会话。
+- 保留 3.6.x 混跑流程。双机 H2 TCP/SSL 物理连接禁用驱动自动重连。升级顺序和异常处理见[发布说明](src/main/resources/release-note.md)。
+
 ## [3.7.4] - 2026-12-22
 
 - 修复普通 H2 连接执行固定校验语句 `prepareStatement("SELECT 1")` 时，换库重试掩盖坏连接、并发摘库或关闭异常可能误停库的问题。

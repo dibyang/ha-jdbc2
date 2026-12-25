@@ -431,6 +431,166 @@ public class ClusterHealthImplTest
 
 	@Test(timeout = 20000)
 	@SuppressWarnings("unchecked")
+	public void removingStandbyMustMarkHostBeforeNextTick() throws Exception { checkRemoval(false, false); }
+
+	@Test(timeout = 20000)
+	public void disputedRemovalMustMarkHostBeforeNextTick() throws Exception { checkRemoval(true, false); }
+
+	@Test(timeout = 20000)
+	public void failedMarkerStillIsolatesReplicaAndRetries() throws Exception { checkRemoval(true, true); }
+
+	@SuppressWarnings({"rawtypes", "unchecked"})
+	private void checkRemoval(boolean disputed, boolean fail) throws Exception
+	{
+		DistributedStateManager manager = stateManager();
+		Member local = new AddressMember(UUID.randomUUID());
+		when(manager.getLocal()).thenReturn(local);
+		MockDatabase a = new MockDatabase("a"), b = new MockDatabase("b");
+		a.setLocal(true);
+		a.setActive(true);
+		b.setActive(true);
+		net.sf.hajdbc.DatabaseClusterConfiguration config = mock(net.sf.hajdbc.DatabaseClusterConfiguration.class);
+		java.util.concurrent.ConcurrentMap<String, MockDatabase> databases = new java.util.concurrent.ConcurrentHashMap<>();
+		databases.put("a", a);
+		databases.put("b", b);
+		when(config.getDatabaseMap()).thenReturn(databases);
+		net.sf.hajdbc.sql.DatabaseClusterImpl cluster = org.mockito.Mockito.spy(
+				new net.sf.hajdbc.sql.DatabaseClusterImpl("pair", config, null));
+		org.mockito.Mockito.doReturn(a).when(cluster).getLocalDatabase();
+		when(manager.getDatabaseCluster()).thenReturn(cluster);
+		when(manager.getLocalStateManager()).thenReturn(mock(net.sf.hajdbc.state.StateManager.class));
+		Balancer routes = new net.sf.hajdbc.balancer.simple.SimpleBalancerFactory().createBalancer(new HashSet<>(databases.values()));
+		for (String name : new String[]{"stateManager", "balancer", "protectedH2Pair"}) {
+			Field f = net.sf.hajdbc.sql.DatabaseClusterImpl.class.getDeclaredField(name);
+			f.setAccessible(true);
+			f.set(cluster, name.equals("stateManager") ? manager : name.equals("balancer") ? routes : Boolean.TRUE);
+		}
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		when(manager.getHealth()).thenReturn(health);
+		when(manager.getMembers()).thenReturn(java.util.Arrays.asList(local, new AddressMember(UUID.randomUUID())));
+		when(manager.getActiveDatabases()).thenReturn(new HashSet<>(databases.keySet()));
+		LocalTokenStore token = new LocalTokenStore("pair.token");
+		token.update(100);
+		try {
+			health.host(local, 100);
+			Assert.assertTrue(health.isHost());
+			Assert.assertFalse(token.isOnlyHost());
+			Path path = token.getPath(), saved = path.resolveSibling("saved");
+			if (fail) {
+				Files.move(path, saved);
+				Files.createDirectory(path);
+			}
+			Assert.assertTrue(disputed ? cluster.deactivateH2Replica(b, "a", -1) : cluster.deactivate(b, manager));
+			Assert.assertEquals(Collections.singleton(a), routes.getDatabases());
+			Method refresh = ClusterHealthImpl.class.getDeclaredMethod("refreshSoleHost");
+			refresh.setAccessible(true);
+			if (fail) {
+				refresh.invoke(health);
+				Files.delete(path);
+				Files.move(saved, path);
+				refresh.invoke(health);
+			}
+			Assert.assertTrue("Single route published without sole-host marker", token.isOnlyHost());
+			// 活动库通知仍滞后，下一轮也不能清除单主证据。
+			refresh.invoke(health);
+			Assert.assertTrue(token.isOnlyHost());
+			Assert.assertEquals(100, token.getToken());
+		} finally { health.stop(); }
+	}
+
+	@Test(timeout = 20000)
+	@SuppressWarnings("unchecked")
+	public void stoppedBackupCannotClearSuccessorMarker() throws Exception
+	{
+		DistributedStateManager oldManager = stateManager(), nextManager = stateManager();
+		Member local = new AddressMember(UUID.randomUUID());
+		when(oldManager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(nextManager.getDatabaseCluster().getNodeCount()).thenReturn(2);
+		when(nextManager.getLocal()).thenReturn(local);
+		when(nextManager.getDatabaseCluster().getLocalDatabase()).thenReturn(mock(net.sf.hajdbc.Database.class));
+		ClusterHealthImpl old = new ClusterHealthImpl(oldManager);
+		ClusterHealthImpl next = new ClusterHealthImpl(nextManager);
+		CountDownLatch entered = new CountDownLatch(1), resume = new CountDownLatch(1);
+		try {
+			old.setState(NodeState.backup);
+			when(oldManager.getLocal()).thenAnswer(call -> {
+				entered.countDown();
+				if (!resume.await(5, TimeUnit.SECONDS)) throw new AssertionError("old round stuck");
+				return local;
+			});
+			java.util.concurrent.Future<?> late = executorService(old, "scheduledService").submit(old);
+			Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
+			old.stop();
+			next.host(local, 1);
+			LocalTokenStore disk = new LocalTokenStore(nextManager.getDatabaseCluster().getId() + ".token");
+			Assert.assertTrue(next.isHost() && disk.isOnlyHost());
+			resume.countDown();
+			late.get(5, TimeUnit.SECONDS);
+			Assert.assertTrue("Stopped backup erased successor marker", disk.isOnlyHost());
+		} finally { resume.countDown(); old.stop(); next.stop(); }
+	}
+
+	@Test(timeout = 20000)
+	@SuppressWarnings("unchecked")
+	public void solePromotionMustBeDurableBeforeNotificationAndRetryOnFailure() throws Exception
+	{
+		checkSolePromotion(NodeState.backup);
+	}
+
+	@Test(timeout = 20000)
+	public void readyWithOneRouteMustPersistBeforePromotionDespiteTwoActiveRecords() throws Exception
+	{
+		checkSolePromotion(NodeState.ready);
+	}
+
+	@SuppressWarnings({"rawtypes", "unchecked"})
+	private void checkSolePromotion(NodeState initial) throws Exception
+	{
+		Member local = new AddressMember(UUID.randomUUID());
+		DistributedStateManager manager = stateManager();
+		DatabaseCluster cluster = manager.getDatabaseCluster();
+		when(cluster.getNodeCount()).thenReturn(2);
+		MockDatabase primary = new MockDatabase("a");
+		primary.setLocal(true);
+		primary.setActive(true);
+		when(cluster.getLocalDatabase()).thenReturn(primary);
+		when(manager.getLocal()).thenReturn(local);
+		if (initial == NodeState.ready) {
+			when(manager.getMembers()).thenReturn(java.util.Arrays.asList(local, new AddressMember(UUID.randomUUID())));
+			when(cluster.getBalancer()).thenReturn(new net.sf.hajdbc.balancer.simple.SimpleBalancerFactory()
+					.createBalancer(Collections.singleton(primary)));
+		} else {
+			when(manager.getMembers()).thenReturn(Collections.singletonList(local));
+		}
+		// 退群或路由收缩先于活动库记录更新。
+		when(manager.getActiveDatabases()).thenReturn(new HashSet<>(java.util.Arrays.asList("a", "b")));
+		LocalTokenStore token = new LocalTokenStore(cluster.getId() + ".token");
+		token.update(98);
+		ClusterHealthImpl health = new ClusterHealthImpl(manager);
+		try {
+			health.setState(initial);
+			Path path = token.getPath();
+			Path saved = Files.move(path, path.resolveSibling("saved-token"));
+			Files.createDirectory(path);
+			health.host(local, 98);
+			Assert.assertNull(health.getHost());
+			Assert.assertEquals(initial, health.getState());
+			verify(cluster, never()).changeState(initial, NodeState.host);
+			Files.delete(path);
+			Files.move(saved, path);
+			org.mockito.Mockito.doAnswer(call -> {
+				Assert.assertTrue(token.isOnlyHost());
+				Assert.assertEquals(98L, token.getToken());
+				return null;
+			}).when(cluster).changeState(initial, NodeState.host);
+			health.host(local, 98);
+			Assert.assertTrue(health.isHost());
+			verify(cluster).changeState(initial, NodeState.host);
+		} finally { health.stop(); }
+	}
+
+	@Test(timeout = 20000)
+	@SuppressWarnings("unchecked")
 	public void coldStartAfterBackupServedWithMissedTokenMessages() throws Exception
 	{
 		Member a = new AddressMember(UUID.randomUUID()), b = new AddressMember(UUID.randomUUID());
@@ -450,8 +610,11 @@ public class ClusterHealthImplTest
 			// 模拟双写成功、两次健康线程进度通知均未到达 B。
 			for (int i = 0; i < 2; i++) { old.incrementToken(); tick.invoke(old); }
 			old.stop();
-			promoted.setState(net.sf.hajdbc.state.distributed.NodeState.host);
-			new LocalTokenStore("right.token").setOnlyHost(true);
+			when(right.getLocal()).thenReturn(b);
+			when(right.getMembers()).thenReturn(Collections.singletonList(b));
+			when(right.getDatabaseCluster().getLocalDatabase()).thenReturn(mock(net.sf.hajdbc.Database.class));
+			promoted.host(b, 98);
+			Assert.assertTrue(promoted.isHost());
 			promoted.incrementToken(); tick.invoke(promoted);
 		} finally { old.stop(); promoted.stop(); }
 		ClusterHealthImpl first = new ClusterHealthImpl(left), second = new ClusterHealthImpl(right);
@@ -462,7 +625,6 @@ public class ClusterHealthImplTest
 			replies.put(a, first.getNodeHealth()); replies.put(b, second.getNodeHealth());
 			Assert.assertEquals(100, replies.get(a).getLocal());
 			Assert.assertEquals(99, replies.get(b).getLocal());
-			Assert.assertTrue(replies.get(b).isLastOnlyHost());
 			when(left.getMembers()).thenReturn(java.util.Arrays.asList(a, b));
 			when(left.executeAll(org.mockito.Matchers.any(NodeHealthCommand.class))).thenReturn(replies);
 			Method elect = ClusterHealthImpl.class.getDeclaredMethod("doElect", long.class);
@@ -470,7 +632,10 @@ public class ClusterHealthImplTest
 			// 模拟已安装 H2 恢复运行时的两个成员。旧成员不报告活动状态。
 			for (NodeHealth reply : replies.values()) reply.setLocalDatabaseActive(false);
 			long begin = System.nanoTime() - TimeUnit.SECONDS.toNanos(12);
-			Assert.assertNull(elect.invoke(first, begin));
+			Object elected = elect.invoke(first, begin);
+			Assert.assertFalse("Cold restart selected the stale former host", replies.entrySet().iterator().next().equals(elected));
+			Assert.assertNull(elected);
+			Assert.assertTrue(replies.get(b).isLastOnlyHost());
 			replies.put(a, replies.remove(a));
 			Assert.assertNull(elect.invoke(first, begin));
 			replies.get(b).setState(net.sf.hajdbc.state.distributed.NodeState.backup);
